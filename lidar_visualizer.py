@@ -11,6 +11,7 @@ import h5py
 import numpy as np
 import open3d as o3d
 
+from segmentation import segmented_cloud
 from clustering import get_colors
 from clustering.config import ClusteringConfig
 
@@ -19,6 +20,7 @@ LEFT_ARROW = 263
 RIGHT_ARROW = 262
 SPACE = 32
 CLUSTER_KEY = ord("C")
+SEGMENT_KEY = ord("S")
 
 
 def ring_colors(rings: np.ndarray, n_rings: int) -> np.ndarray:
@@ -96,6 +98,7 @@ def main():
 
 
     cloud = o3d.geometry.PointCloud()
+    segmentation_enabled = False
 
 
     def load_frame(frame_index: int):
@@ -136,6 +139,10 @@ def main():
                 points.shape[0],
             )
 
+
+        if segmentation_enabled:
+            xyz, colors, counts = segmented_cloud(frame)
+            print('Segmentation counts:', counts)
 
         # ----------------------------------------------------
         # Update cloud
@@ -235,6 +242,13 @@ def main():
     vis.add_geometry(sensor_marker)
 
 
+
+    def toggle_segmentation(vis):
+        nonlocal segmentation_enabled
+        segmentation_enabled = not segmentation_enabled
+        print('Segmentation:', 'ON' if segmentation_enabled else 'OFF')
+        load_frame(current_frame)
+        return True
 
     def toggle_clustering(vis):
 
@@ -380,6 +394,8 @@ def main():
         toggle_playback,
     )
 
+
+    vis.register_key_callback(SEGMENT_KEY, toggle_segmentation)
 
     vis.register_key_callback(
         CLUSTER_KEY,

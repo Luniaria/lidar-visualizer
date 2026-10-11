@@ -5,21 +5,25 @@ from __future__ import annotations
 import argparse
 import colorsys
 import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import cv2
 import h5py
 import numpy as np
 import open3d as o3d
 
+from segmentation import segmented_cloud
 from clustering import get_colors
 from clustering.config import ClusteringConfig
 
+from maritime_urban_tracking import sequences as mut_sequences
 from maritime_urban_tracking.sequences import (
-    SEQUENCE_MULTI_TARGET_PASS_1,
     homogeneous_multiplication,
     invert_transformation,
 )
+
 from maritime_urban_tracking.single_stereo_camera import StereoCamera
 
 
@@ -27,6 +31,117 @@ LEFT_ARROW = 263
 RIGHT_ARROW = 262
 SPACE = 32
 CLUSTER_KEY = ord("C")
+SEGMENT_KEY = ord("S")
+
+
+
+# These are the official MUT sequence objects. We do not derive a camera
+# recording from a processed HDF5 filename or a camera-directory guess.
+OSLO_TIME = ZoneInfo("Europe/Oslo")
+
+
+def find_official_sequence(frame_timestamps_ns: np.ndarray):
+    """Identify which officially documented LiDAR recording contains this HDF5.
+
+    MUT's play_all_together.py selects a Sequence manually. Here we identify
+    that Sequence using the timestamps *inside* the processed LiDAR file and
+    MUT's documented raw-LiDAR recording start times. The chosen Sequence
+    supplies both the camera folder and the extrinsic calibration.
+
+    This is a proposal, not a guarantee: verify_recording_timestamps() must
+    additionally confirm real image trigger timestamps before any projection.
+    """
+    if not len(frame_timestamps_ns):
+        raise ValueError("No LiDAR frame timestamps")
+    if not np.all(np.diff(frame_timestamps_ns) > 0):
+        raise ValueError("LiDAR timestamps are not strictly increasing")
+
+    entries = []
+    for attr in dir(mut_sequences):
+        if not attr.startswith("SEQUENCE_MULTI_TARGET_"):
+            continue
+        seq = getattr(mut_sequences, attr)
+        start_name = Path(seq.path_lidar_and_ins).name
+        try:
+            local_start = datetime.strptime(start_name, "%Y-%m-%d-%H-%M-%S")
+        except ValueError:
+            continue
+        start_ns = int(local_start.replace(tzinfo=OSLO_TIME).timestamp()) * 1_000_000_000
+        entries.append((start_ns, attr, seq))
+    entries.sort(key=lambda row: row[0])
+
+    # Compare all frame times to the original LiDAR recording intervals.
+    # Bound the final interval too: if outside the documented recording dates,
+    # fail rather than silently associating it with the last entry.
+    if not entries:
+        raise RuntimeError("No official MUT multi-target sequences are available")
+
+    count = len(frame_timestamps_ns)
+    candidates = []
+    for i, (start_ns, attr, seq) in enumerate(entries):
+        end_ns = entries[i + 1][0] if i + 1 < len(entries) else start_ns + 10 * 60 * 1_000_000_000
+        within = int(np.count_nonzero(
+            (frame_timestamps_ns >= start_ns) & (frame_timestamps_ns < end_ns)
+        ))
+        candidates.append((within, start_ns, attr, seq))
+
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    best_count, _start_ns, best_attr, best_seq = candidates[0]
+    second_count = candidates[1][0] if len(candidates) > 1 else 0
+
+    if best_count <= count // 2 or best_count == second_count:
+        first_local = datetime.fromtimestamp(int(frame_timestamps_ns[0]) / 1e9, OSLO_TIME)
+        raise RuntimeError(
+            f"Cannot unambiguously identify the original MUT LiDAR recording "
+            f"from {count} frame timestamps (first: {first_local.isoformat()}). "
+            "Refusing to guess a camera sequence."
+        )
+    return best_attr, best_seq
+
+
+def nearest_camera_match(camera_timestamps_ns: np.ndarray, timestamp_ns: int):
+    """Return (index, signed difference in ns) using exact integer arithmetic."""
+    i = int(np.searchsorted(camera_timestamps_ns, timestamp_ns))
+    candidates = []
+    if i < len(camera_timestamps_ns):
+        candidates.append(i)
+    if i > 0:
+        candidates.append(i - 1)
+    if not candidates:
+        raise ValueError("Camera folder contains no timestamped images")
+    best = min(candidates, key=lambda k: abs(int(camera_timestamps_ns[k]) - timestamp_ns))
+    return best, int(camera_timestamps_ns[best]) - timestamp_ns
+
+
+def verify_recording_timestamps(frame_timestamps_ns, camera_timestamps_ns, max_delta_ns):
+    """Fail closed on a wrong recording; per-frame rejection still applies."""
+    offsets = np.array([
+        nearest_camera_match(camera_timestamps_ns, int(t))[1]
+        for t in frame_timestamps_ns
+    ], dtype=np.int64)
+    valid = np.abs(offsets) <= max_delta_ns
+    matching = int(np.count_nonzero(valid))
+    total = len(frame_timestamps_ns)
+    print(f"Frame synchronization: {matching}/{total} scans within "
+          f"{max_delta_ns / 1e6:.1f} ms of a camera trigger")
+    if matching:
+        print(f"Max |camera-LiDAR| of accepted pairs: "
+              f"{np.max(np.abs(offsets[valid])) / 1e6:.3f} ms")
+    if matching == 0:
+        raise RuntimeError(
+            "No LiDAR scan has a camera image within the timestamp tolerance. "
+            "Refusing to display an unverified camera recording. "
+            "Check the processed LiDAR timestamps and camera image files."
+        )
+    if matching < 0.5 * total:
+        raise RuntimeError(
+            f"Only {matching}/{total} LiDAR scans have an image within the "
+            "timestamp tolerance. Likely incomplete or mismatched recording. "
+            "Refusing to continue."
+        )
+    if matching != total:
+        print(f"Warning: {total - matching} scans have no acceptable camera image; "
+              "the camera view will be blank for those frames.")
 
 
 def ring_colors(rings: np.ndarray, n_rings: int) -> np.ndarray:
@@ -72,6 +187,12 @@ def main():
         help="Playback speed",
     )
 
+    parser.add_argument(
+        "--max-sync-ms", type=float, default=50.0,
+        help="Maximum allowed absolute camera-LiDAR trigger difference in "
+             "milliseconds (default 50). Unmatched frames are not projected.",
+    )
+
     args = parser.parse_args()
 
     if args.fps <= 0:
@@ -95,49 +216,42 @@ def main():
         )
 
     # ============================================================
-    # Camera
-    #
-    # From MUT sequences.py:
-    #
-    # SEQUENCE_MULTI_TARGET_PASS_1:
-    #
-    # 2024-07-19 Multi target/
-    #     images/
-    #         2024-07-19-09-37-01_SN46650164
-    #
-    # We construct the path ourselves because MUT's sequences.py
-    # has DATASET_FOLDER hard-coded to the original author's machine.
+    # Official MUT association, automatic from LiDAR frame timestamps.
+    # No user-supplied sequence name and no dependence on HDF5 filenames.
     # ============================================================
 
-    camera_dir = (
-        args.dataset_root
-        / "2024-07-19 Multi target"
-        / "images"
-        / "2024-07-19-09-37-01_SN46650164"
+    if not np.isfinite(args.max_sync_ms) or args.max_sync_ms <= 0:
+        raise ValueError("--max-sync-ms must be a finite positive number")
+    max_delta_ns = int(args.max_sync_ms * 1_000_000)
+
+    frame_timestamps_ns = np.array([
+        int(h5["frames"][key].attrs["timestamp_ns"]) for key in frame_keys
+    ], dtype=np.int64)
+    official_name, sequence = find_official_sequence(frame_timestamps_ns)
+    dataset_subpath = Path(sequence.path_stereo_camera_left).relative_to(
+        Path(mut_sequences.DATASET_FOLDER)
+    )
+    camera_dir = args.dataset_root / dataset_subpath
+    if not camera_dir.is_dir():
+        raise FileNotFoundError(
+            f"Official MUT {official_name} camera folder not found: {camera_dir}"
+        )
+    print(f"Matched official MUT recording: {official_name}")
+    print(f"Camera folder: {camera_dir}")
+    stereo_camera_left = StereoCamera(str(camera_dir))
+    camera_timestamps_ns = np.asarray(
+        stereo_camera_left._timestamps, dtype=np.int64
+    )
+    if len(camera_timestamps_ns) == 0:
+        raise RuntimeError(f"Camera recording has no paired images: {camera_dir}")
+    verify_recording_timestamps(
+        frame_timestamps_ns, camera_timestamps_ns, max_delta_ns
     )
 
-    if not camera_dir.exists():
-        raise FileNotFoundError(
-            f"Camera folder does not exist:\n{camera_dir}"
-        )
-
-    print(f"Camera folder: {camera_dir}")
-
-    stereo_camera_left = StereoCamera(str(camera_dir))
-
-    # ============================================================
-    # Calibration
-    #
-    # This is the same transform chain used in
-    # MUT examples/play_all_together.py.
-    # ============================================================
-
-    sequence = SEQUENCE_MULTI_TARGET_PASS_1
-
+    # Same extrinsic transformation chain as official play_all_together.py.
     H_points_lidar_from_right_cam = invert_transformation(
         sequence.H_points_right_cam_from_lidar
     )
-
     H_points_left_cam_from_lidar = invert_transformation(
         H_points_lidar_from_right_cam
         @ sequence.H_points_right_cam_from_left_cam
@@ -158,6 +272,7 @@ def main():
     )
 
     cloud = o3d.geometry.PointCloud()
+    segmentation_enabled = False
 
     # ============================================================
     # Camera display
@@ -191,7 +306,7 @@ def main():
 
         cv2.putText(
             image,
-            "No camera frame available",
+            "No camera frame within sync tolerance",
             (50, 80),
             cv2.FONT_HERSHEY_SIMPLEX,
             1.2,
@@ -220,28 +335,18 @@ def main():
         xyz_lidar: np.ndarray,
         colors: np.ndarray,
     ):
-        # --------------------------------------------------------
-        # Same idea as MUT play_all_together.py:
-        #
-        # timestamp = lidar.get_timestamp()
-        # stereo_camera_left.set_timestamp(timestamp)
-        # --------------------------------------------------------
-
-        success = stereo_camera_left.set_timestamp(
-            timestamp_ns
+        # Frame synchronization: nearest integer-nanosecond trigger,
+        # with a hard maximum time error. Never silently show a wrong frame.
+        index, delta_ns = nearest_camera_match(
+            camera_timestamps_ns, int(timestamp_ns)
         )
-
-        if not success:
+        if abs(delta_ns) > max_delta_ns:
             show_no_camera_frame(timestamp_ns)
             return
-
-        camera_timestamp_ns = int(
-            stereo_camera_left.get_timestamp()
-        )
-
-        timestamp_difference_ms = (
-            camera_timestamp_ns - timestamp_ns
-        ) * 1e-6
+        camera_timestamp_ns = int(camera_timestamps_ns[index])
+        if not stereo_camera_left.set_timestamp(camera_timestamp_ns):
+            raise RuntimeError("Internal camera timestamp lookup failed")
+        timestamp_difference_ms = delta_ns / 1e6
 
         # --------------------------------------------------------
         # Transform LiDAR XYZ into left-camera frame.
@@ -399,6 +504,10 @@ def main():
                 points.shape[0],
             )
 
+        if segmentation_enabled:
+            xyz, colors, counts = segmented_cloud(frame)
+            print('Segmentation counts:', counts)
+
         # Update Open3D cloud.
         cloud.points = o3d.utility.Vector3dVector(
             xyz.astype(np.float64)
@@ -501,6 +610,13 @@ def main():
             return True
 
         return False
+
+    def toggle_segmentation(vis):
+        nonlocal segmentation_enabled
+        segmentation_enabled = not segmentation_enabled
+        print('Segmentation:', 'ON' if segmentation_enabled else 'OFF')
+        load_frame(current_frame)
+        return True
 
     def toggle_clustering(vis):
         cluster_config.enabled = not cluster_config.enabled
@@ -619,6 +735,8 @@ def main():
         SPACE,
         toggle_playback,
     )
+
+    vis.register_key_callback(SEGMENT_KEY, toggle_segmentation)
 
     vis.register_key_callback(
         CLUSTER_KEY,
