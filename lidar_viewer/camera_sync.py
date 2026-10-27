@@ -18,7 +18,10 @@ def find_official_sequence(frame_timestamps_ns: np.ndarray):
         raise ValueError("LiDAR timestamps must be nonempty and strictly increasing")
     entries = []
     for name in dir(mut_sequences):
-        if not name.startswith("SEQUENCE_MULTI_TARGET_"):
+        if not name.startswith((
+            "SEQUENCE_MULTI_TARGET_",
+            "SEQUENCE_SINGLE_TARGET_",
+        )):
             continue
         sequence = getattr(mut_sequences, name)
         start_name = Path(sequence.path_lidar_and_ins).name
