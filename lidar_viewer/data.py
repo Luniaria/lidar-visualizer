@@ -7,6 +7,8 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+SCALAR_FIELDS = ("range", "intensity", "reflectivity", "ambient")
+
 REQUIRED = (
     "scans/xyz", "scans/ring", "masks/valid_return", "masks/range_keep",
     "frames/source_index", "frames/source_timestamp_ns",
@@ -22,6 +24,10 @@ class LidarFrame:
     timestamp_ns: int
     source_index: int
     lidar_to_piren: np.ndarray | None  # 4 x 4, required only in plan view
+    range: np.ndarray | None = None
+    intensity: np.ndarray | None = None
+    reflectivity: np.ndarray | None = None
+    ambient: np.ndarray | None = None
 
     @property
     def retained(self) -> np.ndarray:
@@ -40,7 +46,10 @@ class OrganizedLidarSequence:
             if len(shape) != 4 or shape[-1] != 3:
                 raise ValueError(f"Invalid scans/xyz shape: {shape}")
             self.count, self.height, self.width, _ = shape
-            for key in ("scans/ring", "masks/valid_return", "masks/range_keep"):
+            keys = ["scans/ring", "masks/valid_return", "masks/range_keep"]
+            keys += [f"scans/{name}" for name in (*SCALAR_FIELDS, "range_raw")
+                     if f"scans/{name}" in self._file]
+            for key in keys:
                 if self._file[key].shape != shape[:3]:
                     raise ValueError(f"Invalid {key} shape")
             for key in ("frames/source_index", "frames/source_timestamp_ns"):
@@ -58,6 +67,12 @@ class OrganizedLidarSequence:
         return self.count
 
     @property
+    def available_color_modes(self) -> tuple[str, ...]:
+        return ("ring", *(name for name in SCALAR_FIELDS
+                          if f"scans/{name}" in self._file or
+                          (name == "range" and "scans/range_raw" in self._file)))
+
+    @property
     def timestamps(self) -> np.ndarray:
         return np.asarray(self._file["frames/source_timestamp_ns"][:], dtype=np.int64)
 
@@ -65,6 +80,10 @@ class OrganizedLidarSequence:
         if not 0 <= index < len(self):
             raise IndexError(index)
         f = self._file
+        channels = {}
+        for name in SCALAR_FIELDS:
+            key = "scans/range_raw" if name == "range" and "scans/range_raw" in f else f"scans/{name}"
+            channels[name] = f[key][index] if key in f else None
         return LidarFrame(
             xyz=f["scans/xyz"][index],
             ring=f["scans/ring"][index],
@@ -74,6 +93,7 @@ class OrganizedLidarSequence:
             source_index=int(f["frames/source_index"][index]),
             lidar_to_piren=(f["frames/lidar_to_piren"][index]
                             if "frames/lidar_to_piren" in f else None),
+            **channels,
         )
 
     def close(self) -> None:
