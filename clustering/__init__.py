@@ -1,5 +1,5 @@
-from .scanline import scanline_cluster
 from .colors import cluster_colors
+from .scanline import scanline_cluster
 
 
 def get_colors(

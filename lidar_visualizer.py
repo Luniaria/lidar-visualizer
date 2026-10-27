@@ -11,10 +11,9 @@ import h5py
 import numpy as np
 import open3d as o3d
 
-from segmentation import segmented_cloud
 from clustering import get_colors
 from clustering.config import ClusteringConfig
-
+from segmentation import segmented_cloud
 
 LEFT_ARROW = 263
 RIGHT_ARROW = 262

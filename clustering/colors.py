@@ -1,7 +1,6 @@
 import numpy as np
 
 
-
 # maybe change for etter conrast?
 def cluster_colors(
     n_points: int,

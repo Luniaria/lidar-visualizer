@@ -13,19 +13,16 @@ import cv2
 import h5py
 import numpy as np
 import open3d as o3d
-
-from segmentation import segmented_cloud
-from clustering import get_colors
-from clustering.config import ClusteringConfig
-
 from maritime_urban_tracking import sequences as mut_sequences
 from maritime_urban_tracking.sequences import (
     homogeneous_multiplication,
     invert_transformation,
 )
-
 from maritime_urban_tracking.single_stereo_camera import StereoCamera
 
+from clustering import get_colors
+from clustering.config import ClusteringConfig
+from segmentation import segmented_cloud
 
 LEFT_ARROW = 263
 RIGHT_ARROW = 262
