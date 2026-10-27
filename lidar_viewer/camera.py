@@ -75,23 +75,24 @@ class CameraViewer:
         else:
             if not self.stereo.set_timestamp(timestamp):
                 raise RuntimeError("Camera timestamp lookup failed")
-            camera_xyz = self.multiply(self.transform, scan.xyz)
-            pixels, visible = self.stereo.project_onto_image(camera_xyz)
-            pixels = np.asarray(pixels)
-            visible = np.asarray(visible, dtype=bool)
-            if len(visible) != len(scan.xyz) or len(pixels) != visible.sum():
-                raise RuntimeError("Projected point count / visibility mask mismatch")
             image_rgb = self.stereo.get_left_image()
             image_rgb = (image_rgb.astype(np.float32) * 127.0 / 255.0
                          + 128.0).astype(np.uint8)
-            for pixel, rgb in zip(pixels, scan.colors[visible]):
-                x, y = (int(round(pixel[0])), int(round(pixel[1])))
-                cv2.circle(image_rgb, (x, y), 1,
-                           tuple(int(c * 255) for c in rgb), -1, cv2.LINE_AA)
+            if len(scan.xyz):
+                camera_xyz = self.multiply(self.transform, scan.xyz)
+                pixels, visible = self.stereo.project_onto_image(camera_xyz)
+                pixels = np.asarray(pixels)
+                visible = np.asarray(visible, dtype=bool)
+                if len(visible) != len(scan.xyz) or len(pixels) != visible.sum():
+                    raise RuntimeError("Projected point count / visibility mask mismatch")
+                for pixel, rgb in zip(pixels, scan.colors[visible]):
+                    x, y = (int(round(pixel[0])), int(round(pixel[1])))
+                    cv2.circle(image_rgb, (x, y), 1,
+                               tuple(int(c * 255) for c in rgb), -1, cv2.LINE_AA)
             image_bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
 
         label = (f"LiDAR {frame_index} | camera {selected} ({self.shift:+d}) "
-                 f"| {scan.color_mode} | dt={delta_ns / 1e6:+.1f} ms")
+                 f"| {scan.color_mode} | {scan.visibility} | dt={delta_ns / 1e6:+.1f} ms")
         if abs(delta_ns) > self.max_delta_ns:
             label += " [manual / out of tolerance]" if self.shift else " [no match]"
         cv2.putText(image_bgr, label, (18, image_bgr.shape[0] - 18),

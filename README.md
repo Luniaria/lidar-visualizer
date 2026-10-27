@@ -11,6 +11,7 @@ python run.py lidar.h5 --mode both --dataset-root /path/to/MUT
 | Left / Right | Previous / next LiDAR frame |
 | Space | Play / pause |
 | I | Ring → range → intensity → reflectivity → ambient |
+| L | Show all ↔ non-land only (when classified) |
 | B | Toggle true bird's-eye view in the LiDAR window |
 | R | Reset bird's-eye view |
 | 1 / 2 / 3 | LiDAR point size |

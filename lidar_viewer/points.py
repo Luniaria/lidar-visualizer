@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import colorsys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from .data import LidarFrame
 
 COLOR_MODES = ("ring", "range", "intensity", "reflectivity", "ambient")
+VISIBILITY_MODES = ("all", "non-land")
 
 PALETTE = np.array([
     [0.16, 0.27, 0.65],
@@ -90,6 +91,8 @@ class PreparedScan:
     timestamp_ns: int
     color_mode: str = "ring"
     color_scale: ColorScale | None = None
+    environment_class: np.ndarray | None = None
+    visibility: str = "all"
 
 
 def prepare_frame(frame: LidarFrame, color_mode: str = "ring") -> PreparedScan:
@@ -111,4 +114,21 @@ def prepare_frame(frame: LidarFrame, color_mode: str = "ring") -> PreparedScan:
         row_indices=rows, column_indices=columns,
         source_index=frame.source_index, timestamp_ns=frame.timestamp_ns,
         color_mode=color_mode,
+        environment_class=(frame.environment_class[rows, columns]
+                           if frame.classified else None),
+    )
+
+
+def display_scan(scan: PreparedScan, visibility: str) -> PreparedScan:
+    if visibility not in VISIBILITY_MODES:
+        raise ValueError(f"Unknown visibility mode: {visibility}")
+    if visibility == "all":
+        return scan
+    if scan.environment_class is None:
+        raise ValueError("Land/non-land classification unavailable")
+    keep = scan.environment_class != 1
+    return replace(
+        scan, xyz=scan.xyz[keep], colors=scan.colors[keep],
+        row_indices=scan.row_indices[keep], column_indices=scan.column_indices[keep],
+        environment_class=scan.environment_class[keep], visibility=visibility,
     )

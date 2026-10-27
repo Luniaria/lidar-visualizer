@@ -7,12 +7,12 @@ from collections.abc import Callable
 import numpy as np
 
 from .plan import planar_xyz
-from .points import PreparedScan, prepare_frame
+from .points import PreparedScan, VISIBILITY_MODES, display_scan, prepare_frame
 
 LEFT_ARROW, RIGHT_ARROW = 263, 262
 KEYS = {
     "left": LEFT_ARROW, "right": RIGHT_ARROW, "space": 32,
-    "b": ord("B"), "r": ord("R"), "i": ord("I"),
+    "b": ord("B"), "r": ord("R"), "i": ord("I"), "l": ord("L"),
     "point_1": ord("1"), "point_2": ord("2"), "point_3": ord("3"),
 }
 
@@ -38,6 +38,7 @@ def run_viewer(
     color_modes = data.available_color_modes
     current_frame = start_frame
     color_index = 0
+    visibility_index = 0
     bird_eye = False
     before_plan = None
     before_point_size = None
@@ -57,7 +58,8 @@ def run_viewer(
 
     def load_frame() -> None:
         frame = data[current_frame]
-        prepared = prepare_frame(frame, color_modes[color_index])
+        prepared = display_scan(prepare_frame(frame, color_modes[color_index]),
+                                VISIBILITY_MODES[visibility_index])
         if show_lidar:
             if bird_eye:
                 if frame.lidar_to_piren is None:
@@ -76,6 +78,7 @@ def run_viewer(
         print(f"LiDAR frame {current_frame}/{len(data) - 1} "
               f"(source {frame.source_index}) | points={len(prepared.xyz)} "
               f"| {'BEV' if bird_eye else '3D'} | color={prepared.color_mode} "
+              f"| visible={prepared.visibility} "
               f"| time={frame.timestamp_ns}")
 
     def reframe() -> None:
@@ -164,9 +167,19 @@ def run_viewer(
         load_frame()
         return True
 
+    def cycle_visibility(_):
+        nonlocal visibility_index
+        if not data[current_frame].classified:
+            print("Land/non-land classification unavailable in this export")
+            return False
+        visibility_index = (visibility_index + 1) % len(VISIBILITY_MODES)
+        load_frame()
+        return True
+
     actions = {
         "left": previous_frame, "right": next_frame, "space": toggle_play,
         "b": toggle_plan, "r": reset_plan, "i": cycle_color,
+        "l": cycle_visibility,
         "point_1": point_size(1), "point_2": point_size(2),
         "point_3": point_size(3),
     }
