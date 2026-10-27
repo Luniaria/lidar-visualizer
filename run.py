@@ -15,6 +15,8 @@ def main(default_mode: str = "lidar"):
     parser.add_argument("--frame", type=int, default=0)
     parser.add_argument("--fps", type=float, default=5.0)
     parser.add_argument("--max-sync-ms", type=float, default=50.0)
+    parser.add_argument("--trajectories-dir", type=Path)
+    parser.add_argument("--vessel-buffer-m", type=float)
     args = parser.parse_args()
 
     if args.mode in ("camera", "both") and args.dataset_root is None:
@@ -29,6 +31,8 @@ def main(default_mode: str = "lidar"):
             run_viewer(
                 data, show_lidar=args.mode != "camera",
                 start_frame=args.frame, fps=args.fps,
+                trajectories_dir=args.trajectories_dir,
+                vessel_buffer_m=args.vessel_buffer_m,
                 on_frame=camera.on_frame if camera else None,
                 poll_action=camera.poll_action if camera else None,
                 camera_is_open=camera.is_open if camera else None,

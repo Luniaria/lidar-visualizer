@@ -7,12 +7,14 @@ from collections.abc import Callable
 import numpy as np
 
 from .plan import planar_xyz
+from .vessel_overlay import VesselOverlay
 from .points import PreparedScan, VISIBILITY_MODES, display_scan, prepare_frame
 
 LEFT_ARROW, RIGHT_ARROW = 263, 262
 KEYS = {
     "left": LEFT_ARROW, "right": RIGHT_ARROW, "space": 32,
     "b": ord("B"), "r": ord("R"), "i": ord("I"), "l": ord("L"),
+    "p": ord("P"),
     "point_1": ord("1"), "point_2": ord("2"), "point_3": ord("3"),
 }
 
@@ -27,6 +29,9 @@ def run_viewer(
     poll_action: Callable[[], str | None] | None = None,
     camera_is_open: Callable[[], bool] | None = None,
     auxiliary_key_handlers: dict[int, Callable[[], None]] | None = None,
+    trajectories_dir=None,
+    vessel_buffer_m: float | None = None,
+    vessel_overlay: VesselOverlay | None = None,
 ) -> None:
     if not len(data) or not 0 <= start_frame < len(data):
         raise IndexError("Invalid starting frame")
@@ -34,6 +39,16 @@ def run_viewer(
         raise ValueError("fps must be positive and finite")
     if not show_lidar and (poll_action is None or camera_is_open is None):
         raise ValueError("Camera-only mode requires camera callbacks")
+    if vessel_buffer_m is not None and (not np.isfinite(vessel_buffer_m) or vessel_buffer_m < 0):
+        raise ValueError("--vessel-buffer-m must be finite and >= 0")
+
+    overlay = vessel_overlay
+    if show_lidar and overlay is None and hasattr(data, "path"):
+        overlay = VesselOverlay.from_export(
+            data.path, len(data), trajectories_dir=trajectories_dir,
+            buffer_m=vessel_buffer_m,
+        )
+    show_vessels = overlay is not None
 
     color_modes = data.available_color_modes
     current_frame = start_frame
@@ -47,14 +62,61 @@ def run_viewer(
     vis = None
     cloud = None
     legend = None
+    vessel_lines = []
 
     if show_lidar:
         import open3d as o3d
         cloud = o3d.geometry.PointCloud()
+        if overlay is not None:
+            print("GNSS vessel outlines: " + ", ".join(v.name for v in overlay.vessels))
+            print(f"Hull: bright | {overlay.buffer_m:g} m buffer: dim | P: show/hide")
+            for i, _ in enumerate(overlay.vessels):
+                bright = overlay.COLORS[i % len(overlay.COLORS)]
+                dim = tuple(c * 0.55 for c in bright)
+                vessel_lines.append((o3d.geometry.LineSet(), o3d.geometry.LineSet(), bright, dim))
         if on_frame is None:
             from .colorbar import LegendWindow
             legend = LegendWindow()
             poll_action = legend.poll_action
+
+    def set_line(lineset, coords, color) -> None:
+        if coords is None or len(coords) < 2:
+            lineset.points = o3d.utility.Vector3dVector(np.empty((0, 3)))
+            lineset.lines = o3d.utility.Vector2iVector(np.empty((0, 2), dtype=np.int32))
+            lineset.colors = o3d.utility.Vector3dVector(np.empty((0, 3)))
+            return
+        coords = np.asarray(coords, dtype=np.float64)
+        edges = np.column_stack((np.arange(len(coords) - 1),
+                                 np.arange(1, len(coords)))).astype(np.int32)
+        lineset.points = o3d.utility.Vector3dVector(coords)
+        lineset.lines = o3d.utility.Vector2iVector(edges)
+        lineset.colors = o3d.utility.Vector3dVector(np.tile(color, (len(edges), 1)))
+
+    def update_vessels(frame_index, transform) -> None:
+        if overlay is None:
+            return
+        if show_vessels:
+            if bird_eye:
+                outlines = overlay.outlines_piren(frame_index)
+            else:
+                if transform is None:
+                    raise ValueError("Vessel outlines require frames/lidar_to_piren")
+                outlines = overlay.outlines_lidar(frame_index, transform)
+        else:
+            outlines = [(None, None)] * len(vessel_lines)
+        for (hull_set, buffer_set, bright, dim), (hull, buffered) in zip(vessel_lines, outlines):
+            if bird_eye:
+                if hull is not None:
+                    hull = np.column_stack((hull[:, 1], hull[:, 0],
+                                            np.full(len(hull), 0.02)))
+                if buffered is not None and len(buffered):
+                    buffered = np.column_stack((buffered[:, 1], buffered[:, 0],
+                                                np.full(len(buffered), 0.02)))
+            set_line(hull_set, hull, bright)
+            set_line(buffer_set, buffered if overlay.buffer_m > 0 else None, dim)
+            if vis is not None:
+                vis.update_geometry(hull_set)
+                vis.update_geometry(buffer_set)
 
     def load_frame() -> None:
         frame = data[current_frame]
@@ -71,6 +133,7 @@ def run_viewer(
             cloud.colors = o3d.utility.Vector3dVector(prepared.colors)
             if vis is not None:
                 vis.update_geometry(cloud)
+            update_vessels(current_frame, frame.lidar_to_piren)
         if on_frame is not None:
             on_frame(current_frame, prepared)
         if legend is not None:
@@ -82,9 +145,13 @@ def run_viewer(
               f"| time={frame.timestamp_ns}")
 
     def reframe() -> None:
-        vis.remove_geometry(cloud, reset_bounding_box=False)
-        vis.add_geometry(cloud, reset_bounding_box=True)
+        for hull_set, buffer_set, *_ in vessel_lines:
+            vis.remove_geometry(hull_set, reset_bounding_box=False)
+            vis.remove_geometry(buffer_set, reset_bounding_box=False)
         vis.reset_view_point(reset_bounding_box=True)
+        for hull_set, buffer_set, *_ in vessel_lines:
+            vis.add_geometry(hull_set, reset_bounding_box=False)
+            vis.add_geometry(buffer_set, reset_bounding_box=False)
 
     def plan_camera() -> None:
         view = vis.get_view_control()
@@ -167,6 +234,16 @@ def run_viewer(
         load_frame()
         return True
 
+    def toggle_vessels(_):
+        nonlocal show_vessels
+        if overlay is None or not show_lidar:
+            print("No GNSS vessel outlines available in this view")
+            return False
+        show_vessels = not show_vessels
+        update_vessels(current_frame, data[current_frame].lidar_to_piren)
+        print("GNSS vessel outlines: " + ("visible" if show_vessels else "hidden"))
+        return True
+
     def cycle_visibility(_):
         nonlocal visibility_index
         if not data[current_frame].classified:
@@ -179,7 +256,7 @@ def run_viewer(
     actions = {
         "left": previous_frame, "right": next_frame, "space": toggle_play,
         "b": toggle_plan, "r": reset_plan, "i": cycle_color,
-        "l": cycle_visibility,
+        "l": cycle_visibility, "p": toggle_vessels,
         "point_1": point_size(1), "point_2": point_size(2),
         "point_3": point_size(3),
     }
@@ -215,6 +292,9 @@ def run_viewer(
     if not vis.create_window(window_name="LiDAR", width=1400, height=900):
         raise RuntimeError("Could not open Open3D window")
     vis.add_geometry(cloud)
+    for hull_set, buffer_set, *_ in vessel_lines:
+        vis.add_geometry(hull_set, reset_bounding_box=False)
+        vis.add_geometry(buffer_set, reset_bounding_box=False)
     for name, key in KEYS.items():
         vis.register_key_callback(key, actions[name])
     for key, handler in (auxiliary_key_handlers or {}).items():

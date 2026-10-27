@@ -89,4 +89,5 @@ def camera_key_action(key: int) -> str | None:
             ord("2"): "point_2", ord("3"): "point_3",
             ord("J"): "camera_prev", ord("K"): "camera_next",
             ord("U"): "camera_nearest", ord("I"): "i", ord("L"): "l",
+            ord("P"): "p",
             ord("Q"): "quit", 27: "quit"}.get(char)
