@@ -14,7 +14,7 @@ LEFT_ARROW, RIGHT_ARROW = 263, 262
 KEYS = {
     "left": LEFT_ARROW, "right": RIGHT_ARROW, "space": 32,
     "b": ord("B"), "r": ord("R"), "i": ord("I"), "l": ord("L"),
-    "p": ord("P"),
+    "p": ord("P"), "f": ord("F"),
     "point_1": ord("1"), "point_2": ord("2"), "point_3": ord("3"),
 }
 
@@ -57,6 +57,7 @@ def run_viewer(
     bird_eye = False
     before_plan = None
     before_point_size = None
+    focused_vessel = -1
     playing = False
     last_frame_time = time.monotonic()
     vis = None
@@ -191,11 +192,47 @@ def run_viewer(
             print("View: true North/East bird's-eye (North up, East right)")
         return True
 
-    def reset_plan(_):
-        if show_lidar and bird_eye:
+    def reset_view(_):
+        if show_lidar:
             reframe()
-            plan_camera()
+            if bird_eye:
+                plan_camera()
         return False
+
+    def focus_vessel(_):
+        nonlocal focused_vessel
+        if overlay is None or not overlay.vessels or not show_lidar:
+            print("No vessel trajectories available for focus")
+            return False
+        focused_vessel = (focused_vessel + 1) % len(overlay.vessels)
+        frame = data[current_frame]
+        if bird_eye:
+            hull = list(overlay.outlines_piren(current_frame))[focused_vessel][0]
+            hull = np.column_stack((hull[:, 1], hull[:, 0], np.zeros(len(hull))))
+        else:
+            hull = list(overlay.outlines_lidar(
+                current_frame, frame.lidar_to_piren))[focused_vessel][0]
+        hull = np.asarray(hull[:-1], dtype=np.float64)
+        center = hull.mean(axis=0)
+        diameter = float(np.ptp(hull, axis=0).max())
+        extent = cloud.get_axis_aligned_bounding_box().get_max_extent()
+        view = vis.get_view_control()
+        view.set_lookat(center)
+        view.set_zoom(min(0.8, (diameter + 2.0) / max(extent, 1.0)))
+        print(f"Focused vessel {focused_vessel + 1}/{len(overlay.vessels)}: "
+              f"{overlay.vessels[focused_vessel].name}")
+        return False
+
+    def navigation_key(direction, depth_in_plan=False):
+        def action(_, key_action, mods):
+            if key_action in (1, 2):
+                forward, right, up = direction
+                if bird_eye and depth_in_plan:
+                    forward, up = up, forward
+                vis.get_view_control().camera_local_translate(
+                    forward * 0.5, right * 0.5, up * 0.5)
+            return False
+        return action
 
     def point_size(size):
         def action(_):
@@ -255,7 +292,7 @@ def run_viewer(
 
     actions = {
         "left": previous_frame, "right": next_frame, "space": toggle_play,
-        "b": toggle_plan, "r": reset_plan, "i": cycle_color,
+        "b": toggle_plan, "r": reset_view, "f": focus_vessel, "i": cycle_color,
         "l": cycle_visibility, "p": toggle_vessels,
         "point_1": point_size(1), "point_2": point_size(2),
         "point_3": point_size(3),
@@ -292,11 +329,19 @@ def run_viewer(
     if not vis.create_window(window_name="LiDAR", width=1400, height=900):
         raise RuntimeError("Could not open Open3D window")
     vis.add_geometry(cloud)
+    vis.get_view_control().set_constant_z_near(0.05)
     for hull_set, buffer_set, *_ in vessel_lines:
         vis.add_geometry(hull_set, reset_bounding_box=False)
         vis.add_geometry(buffer_set, reset_bounding_box=False)
     for name, key in KEYS.items():
         vis.register_key_callback(key, actions[name])
+    for key, direction in {
+        "W": (0, 0, 1), "S": (0, 0, -1),
+        "A": (0, -1, 0), "D": (0, 1, 0),
+        "E": (0, 0, 1), "Z": (0, 0, -1),
+    }.items():
+        vis.register_key_action_callback(
+            ord(key), navigation_key(direction, depth_in_plan=key in ("E", "Z")))
     for key, handler in (auxiliary_key_handlers or {}).items():
         if key in KEYS.values():
             raise ValueError(f"Camera shortcut conflicts with LiDAR key {key}")
