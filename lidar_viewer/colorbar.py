@@ -10,6 +10,8 @@ WINDOW = "LiDAR color scale"
 HEIGHT = 100
 WIDTH = 600
 BG = (28, 29, 34)
+REVIEW_WIDTH = 900
+REVIEW_HEIGHT = 212
 
 
 def format_value(value: float) -> str:
@@ -54,13 +56,43 @@ class LegendWindow:
     def __init__(self):
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WINDOW, WIDTH, HEIGHT)
+        self.pending_action = None
+        self.has_review = False
+        self.undo_available = False
+        cv2.setMouseCallback(WINDOW, self.on_mouse)
 
-    def show(self, scale: ColorScale) -> None:
-        cv2.imshow(WINDOW, render_colorbar(scale))
+    def show(self, scale: ColorScale, editor=None, completed=0, total=0,
+             visibility="all") -> None:
+        self.has_review = editor is not None
+        from .review_ui import can_undo
+        self.undo_available = can_undo(editor)
+        if editor is None:
+            cv2.imshow(WINDOW, render_colorbar(scale))
+            cv2.resizeWindow(WINDOW, WIDTH, HEIGHT)
+            return
+        from .review_ui import draw_review_controls
+        image = np.full((REVIEW_HEIGHT, REVIEW_WIDTH, 3), BG, dtype=np.uint8)
+        draw_review_controls(image, editor, completed, total, visibility)
+        image[112:] = render_colorbar(scale, width=REVIEW_WIDTH)
+        cv2.imshow(WINDOW, image)
+        cv2.resizeWindow(WINDOW, REVIEW_WIDTH, REVIEW_HEIGHT)
+
+    def on_mouse(self, event, x, y, flags, userdata):
+        from .review_ui import hit_review_button, hit_skip_button, hit_undo_button
+        if self.has_review and event == cv2.EVENT_LBUTTONDOWN:
+            if hit_review_button(x, y):
+                self.pending_action = "g"
+            elif hit_skip_button(x, y):
+                self.pending_action = "right"
+            elif hit_undo_button(x, y) and self.undo_available:
+                self.pending_action = "y"
 
     def poll_action(self) -> str | None:
         from .camera_sync import camera_key_action
-        return camera_key_action(cv2.waitKeyEx(1))
+        key = camera_key_action(cv2.waitKeyEx(1))
+        if self.pending_action is not None:
+            key, self.pending_action = self.pending_action, None
+        return key
 
     def close(self) -> None:
         try:

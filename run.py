@@ -17,6 +17,9 @@ def main(default_mode: str = "lidar"):
     parser.add_argument("--max-sync-ms", type=float, default=50.0)
     parser.add_argument("--trajectories-dir", type=Path)
     parser.add_argument("--vessel-buffer-m", type=float)
+    parser.add_argument("--vessel-prism-height-m", type=float, default=8.0)
+    parser.add_argument("--annotations", type=Path)
+    parser.add_argument("--migrate-vessel-ids", action="store_true")
     args = parser.parse_args()
 
     if args.mode in ("camera", "both") and args.dataset_root is None:
@@ -33,9 +36,13 @@ def main(default_mode: str = "lidar"):
                 start_frame=args.frame, fps=args.fps,
                 trajectories_dir=args.trajectories_dir,
                 vessel_buffer_m=args.vessel_buffer_m,
+                vessel_prism_height_m=args.vessel_prism_height_m,
+                annotations_path=args.annotations,
+                migrate_vessel_ids=args.migrate_vessel_ids,
                 on_frame=camera.on_frame if camera else None,
                 poll_action=camera.poll_action if camera else None,
                 camera_is_open=camera.is_open if camera else None,
+                annotation_client=camera,
                 auxiliary_key_handlers={
                     ord("J"): lambda: camera.change_camera("camera_prev"),
                     ord("K"): lambda: camera.change_camera("camera_next"),

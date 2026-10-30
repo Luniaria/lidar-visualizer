@@ -95,10 +95,13 @@ class PreparedScan:
     visibility: str = "all"
 
 
-def prepare_frame(frame: LidarFrame, color_mode: str = "ring") -> PreparedScan:
+def prepare_frame(frame: LidarFrame, color_mode: str = "ring", *,
+                  include_filtered: bool = False) -> PreparedScan:
     if color_mode not in COLOR_MODES:
         raise ValueError(f"Unknown color mode: {color_mode}")
-    rows, columns = np.nonzero(frame.retained)
+    valid = (frame.valid_return & np.isfinite(frame.xyz).all(axis=-1)
+             if include_filtered else frame.retained)
+    rows, columns = np.nonzero(valid)
     xyz = frame.xyz[rows, columns]
     if color_mode == "ring":
         values = frame.ring[rows, columns]

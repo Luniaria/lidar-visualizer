@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from collections.abc import Callable
 
 import numpy as np
 
+from .annotation import AnnotationStore
+from .vessel_ids import ID_TO_NAME
+from .annotation_edit import AnnotationEditor, ScreenSelection, pinhole_pixels
 from .plan import planar_xyz
 from .vessel_overlay import VesselOverlay
 from .points import PreparedScan, VISIBILITY_MODES, display_scan, prepare_frame
@@ -14,7 +18,10 @@ LEFT_ARROW, RIGHT_ARROW = 263, 262
 KEYS = {
     "left": LEFT_ARROW, "right": RIGHT_ARROW, "space": 32,
     "b": ord("B"), "r": ord("R"), "i": ord("I"), "l": ord("L"),
-    "p": ord("P"), "f": ord("F"),
+    "p": ord("P"), "f": ord("F"), "n": ord("N"),
+    "m": ord("M"), "t": ord("T"), "v": ord("V"),
+    "x": ord("X"), "o": ord("O"), "h": ord("H"),
+    "y": ord("Y"), "c": ord("C"), "g": ord("G"), "enter": 257,
     "point_1": ord("1"), "point_2": ord("2"), "point_3": ord("3"),
 }
 
@@ -32,6 +39,10 @@ def run_viewer(
     trajectories_dir=None,
     vessel_buffer_m: float | None = None,
     vessel_overlay: VesselOverlay | None = None,
+    annotations_path=None,
+    migrate_vessel_ids=False,
+    vessel_prism_height_m: float = 8.0,
+    annotation_client=None,
 ) -> None:
     if not len(data) or not 0 <= start_frame < len(data):
         raise IndexError("Invalid starting frame")
@@ -42,13 +53,18 @@ def run_viewer(
     if vessel_buffer_m is not None and (not np.isfinite(vessel_buffer_m) or vessel_buffer_m < 0):
         raise ValueError("--vessel-buffer-m must be finite and >= 0")
 
+    if not np.isfinite(vessel_prism_height_m) or vessel_prism_height_m <= 0:
+        raise ValueError("--vessel-prism-height-m must be positive and finite")
+
     overlay = vessel_overlay
-    if show_lidar and overlay is None and hasattr(data, "path"):
+    if overlay is None and hasattr(data, "path"):
         overlay = VesselOverlay.from_export(
             data.path, len(data), trajectories_dir=trajectories_dir,
             buffer_m=vessel_buffer_m,
         )
     show_vessels = overlay is not None
+    if overlay is not None:
+        print("Annotation IDs: 1 = Day cruiser; 2 = Kayak (fixed for every scenario)")
 
     color_modes = data.available_color_modes
     current_frame = start_frame
@@ -64,15 +80,25 @@ def run_viewer(
     cloud = None
     legend = None
     vessel_lines = []
+    annotation_mode = False
+    annotations = None
+    editor = None
+    mouse_edit = False
+    selection_3d = ScreenSelection()
+    last_mouse = (0.0, 0.0)
+    prepared_current = None
+    cloud_points = None
 
     if show_lidar:
         import open3d as o3d
         cloud = o3d.geometry.PointCloud()
         if overlay is not None:
             print("GNSS vessel outlines: " + ", ".join(v.name for v in overlay.vessels))
-            print(f"Hull: bright | {overlay.buffer_m:g} m buffer: dim | P: show/hide")
-            for i, _ in enumerate(overlay.vessels):
-                bright = overlay.COLORS[i % len(overlay.COLORS)]
+            print(f"Hull: bright prism | {overlay.buffer_m:g} m buffer: dim | P: show/hide")
+            for i, vessel in enumerate(overlay.vessels, 1):
+                print(f"  vessel ID {vessel.vessel_id}: {vessel.kind} [{vessel.name}]")
+            for vessel in overlay.vessels:
+                bright = overlay.COLORS[(vessel.vessel_id - 1) % len(overlay.COLORS)]
                 dim = tuple(c * 0.55 for c in bright)
                 vessel_lines.append((o3d.geometry.LineSet(), o3d.geometry.LineSet(), bright, dim))
         if on_frame is None:
@@ -80,15 +106,16 @@ def run_viewer(
             legend = LegendWindow()
             poll_action = legend.poll_action
 
-    def set_line(lineset, coords, color) -> None:
+    def set_line(lineset, coords, color, edges=None) -> None:
         if coords is None or len(coords) < 2:
             lineset.points = o3d.utility.Vector3dVector(np.empty((0, 3)))
             lineset.lines = o3d.utility.Vector2iVector(np.empty((0, 2), dtype=np.int32))
             lineset.colors = o3d.utility.Vector3dVector(np.empty((0, 3)))
             return
         coords = np.asarray(coords, dtype=np.float64)
-        edges = np.column_stack((np.arange(len(coords) - 1),
-                                 np.arange(1, len(coords)))).astype(np.int32)
+        if edges is None:
+            edges = np.column_stack((np.arange(len(coords) - 1),
+                                     np.arange(1, len(coords)))).astype(np.int32)
         lineset.points = o3d.utility.Vector3dVector(coords)
         lineset.lines = o3d.utility.Vector2iVector(edges)
         lineset.colors = o3d.utility.Vector3dVector(np.tile(color, (len(edges), 1)))
@@ -99,13 +126,18 @@ def run_viewer(
         if show_vessels:
             if bird_eye:
                 outlines = overlay.outlines_piren(frame_index)
+                prisms = None
             else:
                 if transform is None:
                     raise ValueError("Vessel outlines require frames/lidar_to_piren")
                 outlines = overlay.outlines_lidar(frame_index, transform)
+                prisms = list(overlay.prisms_lidar(frame_index, transform,
+                                                    vessel_prism_height_m))
         else:
             outlines = [(None, None)] * len(vessel_lines)
-        for (hull_set, buffer_set, bright, dim), (hull, buffered) in zip(vessel_lines, outlines):
+            prisms = None
+        for i, ((hull_set, buffer_set, bright, dim), (hull, buffered)) in enumerate(
+                zip(vessel_lines, outlines)):
             if bird_eye:
                 if hull is not None:
                     hull = np.column_stack((hull[:, 1], hull[:, 0],
@@ -113,16 +145,27 @@ def run_viewer(
                 if buffered is not None and len(buffered):
                     buffered = np.column_stack((buffered[:, 1], buffered[:, 0],
                                                 np.full(len(buffered), 0.02)))
-            set_line(hull_set, hull, bright)
+            if prisms is not None:
+                coords, edges = prisms[i]
+                set_line(hull_set, coords, bright, edges)
+            else:
+                set_line(hull_set, hull, bright)
             set_line(buffer_set, buffered if overlay.buffer_m > 0 else None, dim)
             if vis is not None:
                 vis.update_geometry(hull_set)
                 vis.update_geometry(buffer_set)
 
     def load_frame() -> None:
+        nonlocal prepared_current, cloud_points
         frame = data[current_frame]
-        prepared = display_scan(prepare_frame(frame, color_modes[color_index]),
-                                VISIBILITY_MODES[visibility_index])
+        prepared = display_scan(
+            prepare_frame(frame, color_modes[color_index], include_filtered=annotation_mode),
+            VISIBILITY_MODES[visibility_index],
+        )
+        if editor is not None and annotation_mode:
+            editor.load(current_frame, frame)
+            prepared = replace(prepared, colors=editor.colors(prepared))
+        prepared_current = prepared
         if show_lidar:
             if bird_eye:
                 if frame.lidar_to_piren is None:
@@ -130,7 +173,8 @@ def run_viewer(
                 xyz = planar_xyz(prepared.xyz, frame.lidar_to_piren)
             else:
                 xyz = prepared.xyz
-            cloud.points = o3d.utility.Vector3dVector(np.asarray(xyz, dtype=np.float64))
+            cloud_points = np.asarray(xyz, dtype=np.float64)
+            cloud.points = o3d.utility.Vector3dVector(cloud_points)
             cloud.colors = o3d.utility.Vector3dVector(prepared.colors)
             if vis is not None:
                 vis.update_geometry(cloud)
@@ -138,11 +182,14 @@ def run_viewer(
         if on_frame is not None:
             on_frame(current_frame, prepared)
         if legend is not None:
-            legend.show(prepared.color_scale)
+            legend.show(prepared.color_scale, editor if annotation_mode else None,
+                        annotations.completed_count() if annotations else 0, len(data),
+                        prepared.visibility)
         print(f"LiDAR frame {current_frame}/{len(data) - 1} "
               f"(source {frame.source_index}) | points={len(prepared.xyz)} "
               f"| {'BEV' if bird_eye else '3D'} | color={prepared.color_mode} "
               f"| visible={prepared.visibility} "
+              f"| annotations={'proposal' if annotation_mode else 'off'} "
               f"| time={frame.timestamp_ns}")
 
     def reframe() -> None:
@@ -219,8 +266,8 @@ def run_viewer(
         view = vis.get_view_control()
         view.set_lookat(center)
         view.set_zoom(min(0.8, (diameter + 2.0) / max(extent, 1.0)))
-        print(f"Focused vessel {focused_vessel + 1}/{len(overlay.vessels)}: "
-              f"{overlay.vessels[focused_vessel].name}")
+        print(f"Focused vessel {overlay.vessels[focused_vessel].vessel_id}: "
+              f"{overlay.vessels[focused_vessel].kind}")
         return False
 
     def navigation_key(direction, depth_in_plan=False):
@@ -245,6 +292,7 @@ def run_viewer(
         nonlocal current_frame, playing
         playing = False
         if current_frame < len(data) - 1:
+            selection_3d.reset()
             current_frame += 1
             load_frame()
             return True
@@ -254,6 +302,7 @@ def run_viewer(
         nonlocal current_frame, playing
         playing = False
         if current_frame > 0:
+            selection_3d.reset()
             current_frame -= 1
             load_frame()
             return True
@@ -281,19 +330,196 @@ def run_viewer(
         print("GNSS vessel outlines: " + ("visible" if show_vessels else "hidden"))
         return True
 
+    def set_mouse_edit(enabled):
+        nonlocal mouse_edit
+        if not show_lidar or vis is None:
+            return
+        mouse_edit = bool(enabled)
+        vis.register_mouse_button_callback(on_3d_button if mouse_edit else None)
+        vis.register_mouse_move_callback(on_3d_move if mouse_edit else None)
+        selection_3d.reset()
+        print("3D mouse: " + ("annotation selection" if mouse_edit else "normal navigation"))
+
+    def toggle_annotations(_):
+        nonlocal annotation_mode, annotations, editor, playing, current_frame
+        if overlay is None:
+            print("Annotation proposals require GNSS vessel trajectories")
+            return False
+        new_session = annotations is None
+        if annotations is None:
+            from pathlib import Path
+            path = annotations_path or Path(data.path).with_suffix(".annotations.h5")
+            annotations = AnnotationStore(path, data, overlay, migrate_vessel_ids=migrate_vessel_ids)
+            editor = AnnotationEditor(annotations, overlay)
+            print(f"Annotations: {path}")
+        playing = False
+        annotation_mode = not annotation_mode
+        if annotation_mode and new_session and annotations.status(int(annotations.source_indices[current_frame])) == "complete":
+            next_index = annotations.next_unconfirmed(current_frame)
+            if next_index is not None:
+                current_frame = next_index
+                print(f"Resuming at unconfirmed frame {current_frame + 1}/{len(data)}")
+        if not annotation_mode and mouse_edit:
+            set_mouse_edit(False)
+        if annotation_client is not None:
+            annotation_client.set_annotations(editor if annotation_mode else None)
+        selection_3d.reset()
+        load_frame()
+        print("Annotations: " + ("editing enabled" if annotation_mode else "hidden"))
+        if annotation_mode:
+            print("T tool | V next vessel | X exclude | O background | H unannotated | "
+                  "Y undo | G confirm/next (or reopen) | right: next/skip | L show/hide land | "
+                  "Enter polygon | C cancel | M 3D mouse edit/navigation")
+        return True
+
+    def confirm_frame(_):
+        nonlocal current_frame, playing
+        if not annotation_mode or editor is None:
+            print("Press N to enable annotations")
+            return False
+        playing = False
+        if editor.status == "complete":
+            editor.reopen()
+        else:
+            editor.confirm()
+            following = annotations.next_unconfirmed(current_frame)
+            if following is not None:
+                current_frame = following
+            else:
+                print("No more pending frames ahead; use arrows to revisit earlier frames")
+        selection_3d.reset()
+        if annotation_client is not None:
+            annotation_client.cancel_selection()
+        load_frame()
+        return True
+
+    def toggle_mouse(_):
+        if not annotation_mode or not show_lidar:
+            print("Press N to enable annotations first")
+            return False
+        set_mouse_edit(not mouse_edit)
+        return False
+
+    def choose_tool(_):
+        if annotation_mode:
+            editor.cycle_tool()
+            selection_3d.reset()
+            if annotation_client is not None:
+                annotation_client.cancel_selection()
+        return False
+
+    def choose_label(label):
+        def action(_):
+            if annotation_mode:
+                editor.set_target(label)
+                if annotation_client is not None:
+                    annotation_client.refresh_overlay()
+            return False
+        return action
+
+    def next_vessel(_):
+        if annotation_mode:
+            editor.next_vessel()
+            if annotation_client is not None:
+                annotation_client.refresh_overlay()
+        return False
+
+    def undo(_):
+        if annotation_mode and editor.undo():
+            load_frame()
+            return True
+        return False
+
+    def cancel_selection(_):
+        selection_3d.reset()
+        if annotation_client is not None:
+            annotation_client.cancel_selection()
+        if show_lidar and vis is not None:
+            load_frame()
+        return False
+
+    def paint_3d(vertices):
+        if editor is None or prepared_current is None or cloud_points is None:
+            return False
+        pixels, visible = pinhole_pixels(
+            cloud_points, vis.get_view_control().convert_to_pinhole_camera_parameters())
+        chosen = selection_3d.mask(editor.tool, pixels, vertices) & visible
+        if editor.paint(prepared_current, chosen):
+            load_frame()
+            return True
+        return False
+
+    def finish_polygon(_):
+        if not annotation_mode:
+            return False
+        vertices = selection_3d.finish(editor.tool)
+        if vertices is not None and show_lidar and vis is not None:
+            paint_3d(vertices)
+        if annotation_client is not None:
+            annotation_client.finish_polygon()
+        return False
+
+    def preview_3d():
+        if not mouse_edit or prepared_current is None or cloud_points is None:
+            return False
+        vertices = list(selection_3d.vertices)
+        if not vertices:
+            return False
+        if editor.tool == "rectangle" and selection_3d.cursor is not None:
+            vertices = [vertices[0], selection_3d.cursor]
+        elif editor.tool == "polygon":
+            if selection_3d.cursor is not None:
+                vertices.append(selection_3d.cursor)
+            if len(vertices) < 3:
+                return False
+        elif editor.tool == "brush" and selection_3d.cursor is not None:
+            vertices.append(selection_3d.cursor)
+        pixels, visible = pinhole_pixels(
+            cloud_points, vis.get_view_control().convert_to_pinhole_camera_parameters())
+        chosen = selection_3d.mask(editor.tool, pixels, vertices) & visible
+        colors = prepared_current.colors.copy()
+        colors[chosen] = (1.0, 1.0, 0.05)
+        cloud.colors = o3d.utility.Vector3dVector(colors)
+        return True
+
+    def on_3d_button(_, button, action, mods):
+        if not mouse_edit or button != 0 or editor is None:
+            return False
+        if action == 1:
+            selection_3d.press(editor.tool, *last_mouse)
+            return preview_3d()
+        if action == 0:
+            vertices = selection_3d.finish(editor.tool, *last_mouse)
+            if vertices is not None:
+                return paint_3d(vertices)
+        return False
+
+    def on_3d_move(_, x, y):
+        nonlocal last_mouse
+        last_mouse = float(x), float(y)
+        if mouse_edit and editor is not None:
+            selection_3d.move(editor.tool, x, y)
+            if selection_3d.vertices:
+                return preview_3d()
+        return False
+
     def cycle_visibility(_):
         nonlocal visibility_index
         if not data[current_frame].classified:
             print("Land/non-land classification unavailable in this export")
             return False
         visibility_index = (visibility_index + 1) % len(VISIBILITY_MODES)
+        print(f"LiDAR visibility: {VISIBILITY_MODES[visibility_index]} (display only)")
         load_frame()
         return True
 
     actions = {
         "left": previous_frame, "right": next_frame, "space": toggle_play,
         "b": toggle_plan, "r": reset_view, "f": focus_vessel, "i": cycle_color,
-        "l": cycle_visibility, "p": toggle_vessels,
+        "l": cycle_visibility, "p": toggle_vessels, "n": toggle_annotations,
+        "m": toggle_mouse, "t": choose_tool, "v": next_vessel,
+        "x": choose_label(-2), "o": choose_label(0), "h": choose_label(-1),
+        "y": undo, "c": cancel_selection, "g": confirm_frame, "enter": finish_polygon,
         "point_1": point_size(1), "point_2": point_size(2),
         "point_3": point_size(3),
     }
@@ -307,9 +533,13 @@ def run_viewer(
                 geometry_changed = bool(actions[action](_))
             elif action == "quit":
                 return "quit"
+            elif action == "annotation_dirty":
+                load_frame()
+                geometry_changed = True
         if playing and time.monotonic() - last_frame_time >= 1.0 / fps:
             last_frame_time = time.monotonic()
             if current_frame < len(data) - 1:
+                selection_3d.reset()
                 current_frame += 1
                 load_frame()
                 geometry_changed = True
@@ -319,10 +549,14 @@ def run_viewer(
 
     load_frame()
     if not show_lidar:
-        while True:
-            if animate() == "quit" or not camera_is_open():
-                break
-            time.sleep(0.01)
+        try:
+            while True:
+                if animate() == "quit" or not camera_is_open():
+                    break
+                time.sleep(0.01)
+        finally:
+            if annotations is not None:
+                annotations.close()
         return
 
     vis = o3d.visualization.VisualizerWithKeyCallback()
@@ -358,6 +592,8 @@ def run_viewer(
         vis.destroy_window()
         if legend is not None:
             legend.close()
+        if annotations is not None:
+            annotations.close()
 
 
 run_lidar_viewer = run_viewer

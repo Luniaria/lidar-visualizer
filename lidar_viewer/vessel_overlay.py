@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+from .vessel_ids import ID_TO_NAME, vessel_id
+
 import numpy as np
 
 
@@ -63,6 +65,8 @@ class VesselState:
     name: str
     body: np.ndarray
     states: np.ndarray
+    vessel_id: int
+    kind: str
 
 
 class VesselOverlay:
@@ -73,7 +77,10 @@ class VesselOverlay:
     def __init__(self, vessels: list[VesselState], *, buffer_m: float = 0.5):
         if not np.isfinite(buffer_m) or buffer_m < 0:
             raise ValueError("--vessel-buffer-m must be finite and >= 0")
-        self.vessels = vessels
+        ids = [v.vessel_id for v in vessels]
+        if len(ids) != len(set(ids)) or any(i not in ID_TO_NAME for i in ids):
+            raise ValueError("Each known vessel identity may appear only once")
+        self.vessels = sorted(vessels, key=lambda vessel: vessel.vessel_id)
         self.buffer_m = float(buffer_m)
 
     @classmethod
@@ -106,6 +113,7 @@ class VesselOverlay:
                             if metadata is not None else 0.5)
                 if buffer_m == 0 and (metadata is None or not metadata.attrs.get("classify_trajectories", False)):
                     buffer_m = 0.5
+            sequence = str(f["metadata"].attrs.get("source_sequence", "")) if "metadata" in f else ""
             n_masks = (f["derived/trajectory_polygon_masks"].shape[1]
                        if "derived/trajectory_polygon_masks" in f else None)
 
@@ -136,11 +144,13 @@ class VesselOverlay:
                     raise ValueError(
                         f"{directory.name}: trajectory timestamps differ from LiDAR timestamps"
                     )
+            identity, evidence = vessel_id(directory, meta, sequence)
+            print(f"GNSS {directory.name}: ID {identity} {ID_TO_NAME[identity]} ({evidence})")
             body = hull_body_points(meta["extent_params"])
             states = df[["N", "E", "heading"]].to_numpy(dtype=np.float64)
             if not np.isfinite(states).all():
                 raise ValueError(f"Non-finite vessel trajectory states: {state_path}")
-            vessels.append(VesselState(directory.name, body, states))
+            vessels.append(VesselState(directory.name, body, states, identity, ID_TO_NAME[identity]))
         return cls(vessels, buffer_m=buffer_m)
 
     def contour_in_piren(self, vessel_index: int, frame_index: int) -> np.ndarray:
@@ -185,3 +195,27 @@ class VesselOverlay:
                 lidar = piren @ inv.T
                 contours.append(lidar[:, :3])
             yield tuple(contours)
+
+    def prisms_lidar(self, frame_index: int, lidar_to_piren: np.ndarray,
+                     height_m: float = 8.0):
+        transform = np.asarray(lidar_to_piren, dtype=np.float64)
+        if transform.shape != (4, 4) or not np.isfinite(transform).all():
+            raise ValueError("Invalid lidar_to_piren matrix")
+        if not np.isfinite(height_m) or height_m <= 0:
+            raise ValueError("Prism height must be positive and finite")
+        inverse = np.linalg.inv(transform)
+        depth = transform[2, 3]
+        for i in range(len(self.vessels)):
+            hull = self.contour_in_piren(i, frame_index)[:-1]
+            n = len(hull)
+            layers = []
+            for d in (depth - height_m / 2, depth + height_m / 2):
+                points = np.column_stack((hull, np.full(n, d), np.ones(n)))
+                layers.append((points @ inverse.T)[:, :3])
+            coords = np.vstack(layers)
+            indices = np.arange(n, dtype=np.int32)
+            edges = [np.column_stack((indices, (indices + 1) % n)),
+                     np.column_stack((indices + n, (indices + 1) % n + n))]
+            supports = np.unique(np.linspace(0, n - 1, min(n, 12), dtype=np.int32))
+            edges.append(np.column_stack((supports, supports + n)))
+            yield coords, np.vstack(edges)

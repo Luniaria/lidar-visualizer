@@ -15,6 +15,9 @@ from .camera_sync import (
 )
 from .points import PreparedScan
 from .colorbar import render_colorbar
+from .annotation_edit import ScreenSelection
+from .review_ui import (draw_review_controls, hit_review_button, hit_skip_button,
+                        hit_undo_button, can_undo)
 
 CAMERA_WINDOW = "Camera and LiDAR projection"
 CAMERA_ACTIONS = ("camera_prev", "camera_nearest", "camera_next")
@@ -47,12 +50,26 @@ class CameraViewer:
         self.multiply = homogeneous_multiplication
         self.shift = 0
         self.last_scan: tuple[int, PreparedScan] | None = None
+        self.annotation_editor = None
+        self.selection = ScreenSelection()
+        self.pending_refresh = False
+        self.pending_action = None
+        self.projected_points = None
+        self.projected_visible = None
 
         cv2.namedWindow(CAMERA_WINDOW, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(CAMERA_WINDOW, 1200, 800)
         cv2.setMouseCallback(CAMERA_WINDOW, self.on_mouse)
 
+    def set_annotations(self, editor) -> None:
+        self.annotation_editor = editor
+        self.selection.reset()
+        if self.last_scan is not None:
+            self.refresh_overlay()
+
     def on_frame(self, index: int, scan: PreparedScan) -> None:
+        if self.last_scan is not None and self.last_scan[0] != index:
+            self.selection.reset()
         self.last_scan = index, scan
         self.update()
 
@@ -60,6 +77,8 @@ class CameraViewer:
         if self.last_scan is None:
             return
         frame_index, scan = self.last_scan
+        self.projected_points = np.full((len(scan.xyz), 2), np.nan, dtype=np.float64)
+        self.projected_visible = np.zeros(len(scan.xyz), dtype=bool)
         nearest, nearest_delta = nearest_camera_match(self.timestamps, scan.timestamp_ns)
         selected = nearest + self.shift
         if not 0 <= selected < len(self.timestamps):
@@ -85,6 +104,8 @@ class CameraViewer:
                 visible = np.asarray(visible, dtype=bool)
                 if len(visible) != len(scan.xyz) or len(pixels) != visible.sum():
                     raise RuntimeError("Projected point count / visibility mask mismatch")
+                self.projected_points[visible] = pixels
+                self.projected_visible = visible
                 for pixel, rgb in zip(pixels, scan.colors[visible]):
                     x, y = (int(round(pixel[0])), int(round(pixel[1])))
                     cv2.circle(image_rgb, (x, y), 1,
@@ -98,6 +119,23 @@ class CameraViewer:
         cv2.putText(image_bgr, label, (18, image_bgr.shape[0] - 18),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.53, (255, 255, 255), 1, cv2.LINE_AA)
         self.draw_buttons(image_bgr)
+        self.base_image = image_bgr
+        self.refresh_overlay()
+
+    def refresh_overlay(self):
+        if not hasattr(self, "base_image") or self.last_scan is None:
+            return
+        scan = self.last_scan[1]
+        image_bgr = self.base_image.copy()
+        self.draw_annotation(image_bgr)
+        if self.annotation_editor is not None:
+            editor = self.annotation_editor
+            draw_review_controls(image_bgr, editor,
+                                 editor.store.completed_count(), len(editor.store.source_indices),
+                                 scan.visibility)
+            self.draw_buttons(image_bgr)
+            if scan.environment_class is not None:
+                self.draw_land_button(image_bgr, scan.visibility)
         if scan.color_scale is not None:
             legend = render_colorbar(scan.color_scale, width=min(image_bgr.shape[1], 650))
             footer = np.full((legend.shape[0], image_bgr.shape[1], 3),
@@ -119,6 +157,19 @@ class CameraViewer:
             cv2.putText(image, label, (x + 8, 32), cv2.FONT_HERSHEY_SIMPLEX,
                         0.41, (255, 255, 255), 1, cv2.LINE_AA)
 
+    @staticmethod
+    def land_button_rect(width):
+        return width - 181, 59, width - 18, 105
+
+    @classmethod
+    def draw_land_button(cls, image, visibility):
+        x0, y0, x1, y1 = cls.land_button_rect(image.shape[1])
+        cv2.rectangle(image, (x0, y0), (x1, y1), (44, 53, 64), -1)
+        cv2.rectangle(image, (x0, y0), (x1, y1), (150, 160, 170), 1)
+        label = "SHOW LAND (L)" if visibility == "non-land" else "HIDE LAND (L)"
+        cv2.putText(image, label, (x0 + 8, y0 + 28), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.44, (255, 255, 255), 1, cv2.LINE_AA)
+
     def change_camera(self, action: str) -> None:
         if self.last_scan is None:
             return
@@ -131,36 +182,110 @@ class CameraViewer:
         else:
             print("Beginning/end of camera recording")
 
-    def on_mouse(self, event, x, y, flags, userdata) -> None:
-        if event != cv2.EVENT_LBUTTONDOWN or self.last_scan is None:
+    def draw_annotation(self, image) -> None:
+        editor = self.annotation_editor
+        if editor is None:
             return
-        width, height = self.stereo.image_shape_wh
+        pts = np.asarray(self.selection.vertices, dtype=np.int32)
+        if not len(pts):
+            return
+        if editor.tool == "rectangle" and self.selection.cursor is not None:
+            cv2.rectangle(image, tuple(pts[0]), tuple(map(int, self.selection.cursor)),
+                          (0, 255, 255), 1)
+        elif editor.tool == "polygon":
+            if len(pts) > 1:
+                cv2.polylines(image, [pts], False, (0, 255, 255), 1, cv2.LINE_AA)
+            if self.selection.cursor is not None:
+                cv2.line(image, tuple(pts[-1]), tuple(map(int, self.selection.cursor)),
+                         (0, 255, 255), 1, cv2.LINE_AA)
+        elif editor.tool == "brush":
+            cv2.polylines(image, [pts], False, (0, 255, 255),
+                          max(1, int(self.selection.radius * 2)))
 
+    def edit_selection(self, vertices) -> None:
+        if self.annotation_editor is None or self.last_scan is None:
+            return
+        pixels = self.projected_points
+        if pixels is None:
+            return
+        mask = self.selection.mask(self.annotation_editor.tool, pixels, vertices)
+        mask &= self.projected_visible
+        if self.annotation_editor.paint(self.last_scan[1], mask):
+            self.pending_refresh = True
+
+    def finish_polygon(self) -> None:
+        if self.annotation_editor is None or self.annotation_editor.tool != "polygon":
+            return
+        vertices = self.selection.finish("polygon")
+        if vertices is not None:
+            self.edit_selection(vertices)
+        self.refresh_overlay()
+
+    def cancel_selection(self) -> None:
+        self.selection.reset()
+        self.refresh_overlay()
+
+    def on_mouse(self, event, x, y, flags, userdata) -> None:
+        if self.last_scan is None:
+            return
         def hit(px, py):
+            w = self.stereo.image_shape_wh[0]
             for i, action in enumerate(CAMERA_ACTIONS):
-                x0 = width - 352 + i * 114
+                x0 = w - 352 + i * 114
                 if x0 <= px <= x0 + 108 and 10 <= py <= 43:
                     return action
             return None
 
-        action = hit(x, y)
-        if action is None:
-            try:
-                _, _, window_width, window_height = cv2.getWindowImageRect(CAMERA_WINDOW)
-                if window_width > 0 and window_height > 0:
-                    display_height, display_width = self.display_shape
-                    action = hit(int(x * display_width / window_width),
-                                 int(y * display_height / window_height))
-            except (cv2.error, AttributeError):
-                pass
-        if action is not None:
-            self.change_camera(action)
+        width, height = self.stereo.image_shape_wh
+        if self.display_shape[1] != width:
+            x = int(x * width / self.display_shape[1])
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if self.annotation_editor is not None and self.last_scan[1].environment_class is not None:
+                x0, y0, x1, y1 = self.land_button_rect(width)
+                if x0 <= x <= x1 and y0 <= y <= y1:
+                    self.pending_action = "l"
+                    return
+            if self.annotation_editor is not None and hit_review_button(x, y):
+                self.pending_action = "g"
+                return
+            if self.annotation_editor is not None and hit_skip_button(x, y):
+                self.pending_action = "right"
+                return
+            if self.annotation_editor is not None and hit_undo_button(x, y):
+                if can_undo(self.annotation_editor):
+                    self.pending_action = "y"
+                return
+            action = hit(x, y)
+            if action is not None:
+                self.change_camera(action)
+                return
+        if self.annotation_editor is None or not (0 <= x < width and 112 <= y < height):
+            return
+        tool = self.annotation_editor.tool
+        if event == cv2.EVENT_LBUTTONDOWN:
+            self.selection.press(tool, x, y)
+        elif event == cv2.EVENT_MOUSEMOVE:
+            if not self.selection.vertices:
+                return
+            self.selection.move(tool, x, y)
+        elif event == cv2.EVENT_LBUTTONUP and tool != "polygon":
+            vertices = self.selection.finish(tool, x, y)
+            if vertices is not None:
+                self.edit_selection(vertices)
+        else:
+            return
+        self.refresh_overlay()
 
     def poll_action(self) -> str | None:
         action = camera_key_action(cv2.waitKeyEx(1))
+        if self.pending_action is not None:
+            action, self.pending_action = self.pending_action, None
         if action in CAMERA_ACTIONS:
             self.change_camera(action)
             return None
+        if action is None and self.pending_refresh:
+            self.pending_refresh = False
+            return "annotation_dirty"
         return action
 
     def is_open(self) -> bool:
