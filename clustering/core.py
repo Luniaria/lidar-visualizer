@@ -15,6 +15,7 @@ class ClusterInput:
     scan_shape: tuple[int, int]
     intensity: np.ndarray | None
     reflectivity: np.ndarray | None
+    missing_return: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ def make_cluster_input(frame: LidarFrame) -> ClusterInput:
         scan_shape=frame.xyz.shape[:2],
         intensity=select(frame.intensity),
         reflectivity=select(frame.reflectivity),
+        missing_return=readonly(~frame.valid_return),
     )
 
 

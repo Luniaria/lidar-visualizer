@@ -7,9 +7,10 @@ from pathlib import Path
 
 from .dbscan import dbscan_cluster
 from .bogoslavskyi import bogoslavskyi_cluster
+from .burger import burger_cluster
 
 
-METHODS = {"dbscan": dbscan_cluster, "bogoslavskyi": bogoslavskyi_cluster}
+METHODS = {"dbscan": dbscan_cluster, "bogoslavskyi": bogoslavskyi_cluster, "burger": burger_cluster}
 
 
 def load_config(path):
@@ -44,9 +45,21 @@ def configured_methods(config):
         if signature in seen:
             raise ValueError(f"Duplicate clustering configuration: {signature}")
         seen.add(signature)
-        prefix = (f"{config.METHOD}_theta{params['theta_deg']:g}".replace('.', 'p')
-                  if config.METHOD == 'bogoslavskyi'
-                  else f"{config.METHOD}_{params.get('dimensions', 'default')}")
+        if config.METHOD == "bogoslavskyi":
+            prefix = f"bogoslavskyi_theta{params['theta_deg']:g}"
+        elif config.METHOD == "burger":
+            prefix = f"burger_v{params.get('tv', 0.5):g}_h{params.get('th', 0.45):g}"
+            if "bridge_missing" in params:
+                prefix += "_bridge" if params["bridge_missing"] else "_plain"
+            if params.get("bridge_missing"):
+                prefix += f"_g{params.get('max_missing', 30)}_d{params.get('max_endpoint_distance', 1.3):g}"
+            for name in ("ka", "kc"):
+
+                if name in params:
+                    prefix += f"_{name}{params[name]:g}"
+        else:
+            prefix = f"{config.METHOD}_{params.get('dimensions', 'default')}"
+        prefix = prefix.replace(".", "p")
         counts[prefix] += 1
         config_id = f"{prefix}_{counts[prefix]:02d}"
         methods.append((config_id, config.METHOD, params,
