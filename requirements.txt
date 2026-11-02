@@ -6,3 +6,4 @@ pandas
 pyarrow
 scipy
 shapely
+scikit-learn

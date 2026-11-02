@@ -23,6 +23,7 @@ KEYS = {
     "x": ord("X"), "o": ord("O"), "h": ord("H"),
     "y": ord("Y"), "c": ord("C"), "g": ord("G"), "enter": 257,
     "point_1": ord("1"), "point_2": ord("2"), "point_3": ord("3"),
+    "prev_config": ord(","), "next_config": ord("."),
 }
 
 
@@ -43,6 +44,7 @@ def run_viewer(
     migrate_vessel_ids=False,
     vessel_prism_height_m: float = 8.0,
     annotation_client=None,
+    cluster_variants=None,
 ) -> None:
     if not len(data) or not 0 <= start_frame < len(data):
         raise IndexError("Invalid starting frame")
@@ -81,6 +83,8 @@ def run_viewer(
     legend = None
     vessel_lines = []
     annotation_mode = False
+    clustering_enabled = bool(cluster_variants)
+    cluster_index = 0
     annotations = None
     editor = None
     mouse_edit = False
@@ -158,13 +162,26 @@ def run_viewer(
     def load_frame() -> None:
         nonlocal prepared_current, cloud_points
         frame = data[current_frame]
-        prepared = display_scan(
-            prepare_frame(frame, color_modes[color_index], include_filtered=annotation_mode),
-            VISIBILITY_MODES[visibility_index],
-        )
-        if editor is not None and annotation_mode:
-            editor.load(current_frame, frame)
-            prepared = replace(prepared, colors=editor.colors(prepared))
+        cluster_summary = None
+        if clustering_enabled:
+            from clustering.preview import clustering_scan
+            config_id, _, params, method = cluster_variants[cluster_index]
+            prepared, result, singletons = clustering_scan(frame, method)
+            settings = ", ".join(f"{key}={value}" for key, value in params.items())
+            cluster_summary = (
+                f"{cluster_index + 1}/{len(cluster_variants)} | {config_id}"
+                + (f" | {settings}" if settings else "")
+                + f"\nclusters={result.cluster_count} | singletons={singletons} "
+                f"| runtime={result.runtime_s * 1000:.2f} ms"
+            )
+        else:
+            prepared = display_scan(
+                prepare_frame(frame, color_modes[color_index], include_filtered=annotation_mode),
+                VISIBILITY_MODES[visibility_index],
+            )
+            if editor is not None and annotation_mode:
+                editor.load(current_frame, frame)
+                prepared = replace(prepared, colors=editor.colors(prepared))
         prepared_current = prepared
         if show_lidar:
             if bird_eye:
@@ -184,13 +201,15 @@ def run_viewer(
         if legend is not None:
             legend.show(prepared.color_scale, editor if annotation_mode else None,
                         annotations.completed_count() if annotations else 0, len(data),
-                        prepared.visibility)
+                        prepared.visibility, cluster_info=cluster_summary)
+        cluster_text = cluster_summary.replace("\n", " | ") if cluster_summary else None
         print(f"LiDAR frame {current_frame}/{len(data) - 1} "
               f"(source {frame.source_index}) | points={len(prepared.xyz)} "
               f"| {'BEV' if bird_eye else '3D'} | color={prepared.color_mode} "
               f"| visible={prepared.visibility} "
               f"| annotations={'proposal' if annotation_mode else 'off'} "
-              f"| time={frame.timestamp_ns}")
+              f"| time={frame.timestamp_ns}"
+              + (f" | {cluster_text}" if cluster_text else ""))
 
     def reframe() -> None:
         for hull_set, buffer_set, *_ in vessel_lines:
@@ -317,7 +336,8 @@ def run_viewer(
     def cycle_color(_):
         nonlocal color_index
         color_index = (color_index + 1) % len(color_modes)
-        load_frame()
+        if not clustering_enabled:
+            load_frame()
         return True
 
     def toggle_vessels(_):
@@ -341,7 +361,7 @@ def run_viewer(
         print("3D mouse: " + ("annotation selection" if mouse_edit else "normal navigation"))
 
     def toggle_annotations(_):
-        nonlocal annotation_mode, annotations, editor, playing, current_frame
+        nonlocal annotation_mode, annotations, editor, playing, current_frame, clustering_enabled
         if overlay is None:
             print("Annotation proposals require GNSS vessel trajectories")
             return False
@@ -353,6 +373,9 @@ def run_viewer(
             editor = AnnotationEditor(annotations, overlay)
             print(f"Annotations: {path}")
         playing = False
+        if clustering_enabled:
+            clustering_enabled = False
+            print("Clustering view disabled for annotation editing")
         annotation_mode = not annotation_mode
         if annotation_mode and new_session and annotations.status(int(annotations.source_indices[current_frame])) == "complete":
             next_index = annotations.next_unconfirmed(current_frame)
@@ -503,8 +526,36 @@ def run_viewer(
                 return preview_3d()
         return False
 
+    def toggle_clustering(_):
+        nonlocal clustering_enabled, playing
+        if annotation_mode:
+            return cancel_selection(_)
+        if not cluster_variants:
+            print("Clustering unavailable: pass --clustering-config configs/dbscan.py")
+            return False
+        playing = False
+        clustering_enabled = not clustering_enabled
+        load_frame()
+        print("Clustering view: " + ("on" if clustering_enabled else "off"))
+        return True
+
+    def cycle_cluster_config(direction):
+        def action(_):
+            nonlocal cluster_index, clustering_enabled, playing
+            if annotation_mode or not cluster_variants:
+                return False
+            playing = False
+            cluster_index = (cluster_index + direction) % len(cluster_variants)
+            clustering_enabled = True
+            load_frame()
+            return True
+        return action
+
     def cycle_visibility(_):
         nonlocal visibility_index
+        if clustering_enabled:
+            print("Clustering view always shows only non-land measurements")
+            return False
         if not data[current_frame].classified:
             print("Land/non-land classification unavailable in this export")
             return False
@@ -519,7 +570,8 @@ def run_viewer(
         "l": cycle_visibility, "p": toggle_vessels, "n": toggle_annotations,
         "m": toggle_mouse, "t": choose_tool, "v": next_vessel,
         "x": choose_label(-2), "o": choose_label(0), "h": choose_label(-1),
-        "y": undo, "c": cancel_selection, "g": confirm_frame, "enter": finish_polygon,
+        "y": undo, "c": toggle_clustering, "g": confirm_frame, "enter": finish_polygon,
+        "prev_config": cycle_cluster_config(-1), "next_config": cycle_cluster_config(1),
         "point_1": point_size(1), "point_2": point_size(2),
         "point_3": point_size(3),
     }

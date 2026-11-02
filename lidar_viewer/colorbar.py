@@ -61,13 +61,22 @@ class LegendWindow:
         self.undo_available = False
         cv2.setMouseCallback(WINDOW, self.on_mouse)
 
-    def show(self, scale: ColorScale, editor=None, completed=0, total=0,
-             visibility="all") -> None:
+    def show(self, scale: ColorScale | None, editor=None, completed=0, total=0,
+             visibility="all", cluster_info=None) -> None:
         self.has_review = editor is not None
         from .review_ui import can_undo
         self.undo_available = can_undo(editor)
         if editor is None:
-            cv2.imshow(WINDOW, render_colorbar(scale))
+            if cluster_info is not None:
+                image = np.full((HEIGHT, WIDTH, 3), BG, dtype=np.uint8)
+                cv2.putText(image, "Clustering | non-land only | , / . to switch", (18, 24),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.52, (240, 240, 240), 1, cv2.LINE_AA)
+                for y, line in zip((51, 75), cluster_info.splitlines()):
+                    cv2.putText(image, line, (18, y),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.43, (240, 240, 240), 1, cv2.LINE_AA)
+            else:
+                image = render_colorbar(scale)
+            cv2.imshow(WINDOW, image)
             cv2.resizeWindow(WINDOW, WIDTH, HEIGHT)
             return
         from .review_ui import draw_review_controls

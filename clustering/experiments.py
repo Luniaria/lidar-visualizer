@@ -1,0 +1,53 @@
+import importlib.util
+import json
+from collections import defaultdict
+from functools import partial
+from itertools import product
+from pathlib import Path
+
+from .dbscan import dbscan_cluster
+
+
+METHODS = {"dbscan": dbscan_cluster}
+
+
+def load_config(path):
+    path = Path(path).resolve()
+    spec = importlib.util.spec_from_file_location("clustering_experiment_config", path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Cannot load clustering configuration: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for name in ("METHOD", "EXPERIMENT_NAME", "SCENARIOS", "PARAMETERS"):
+        if not hasattr(module, name):
+            raise ValueError(f"Missing {name} in {path}")
+    if module.METHOD not in METHODS:
+        raise ValueError(f"Unknown clustering method: {module.METHOD}")
+    if not isinstance(module.SCENARIOS, (list, tuple)) or not module.SCENARIOS:
+        raise ValueError("SCENARIOS must contain at least one scenario")
+    if len(module.SCENARIOS) != len(set(module.SCENARIOS)):
+        raise ValueError("Duplicate scenarios in SCENARIOS")
+    if not isinstance(module.PARAMETERS, dict):
+        raise ValueError("PARAMETERS must be a dictionary")
+    return module
+
+
+def configured_methods(config):
+    keys = tuple(config.PARAMETERS)
+    counts = defaultdict(int)
+    seen = set()
+    methods = []
+    for values in product(*(config.PARAMETERS[key] for key in keys)):
+        params = dict(zip(keys, values))
+        signature = json.dumps([config.METHOD, params], sort_keys=True)
+        if signature in seen:
+            raise ValueError(f"Duplicate clustering configuration: {signature}")
+        seen.add(signature)
+        prefix = f"{config.METHOD}_{params.get('dimensions', 'default')}"
+        counts[prefix] += 1
+        config_id = f"{prefix}_{counts[prefix]:02d}"
+        methods.append((config_id, config.METHOD, params,
+                        partial(METHODS[config.METHOD], **params)))
+    if not methods:
+        raise ValueError("No clustering configurations specified")
+    return methods
