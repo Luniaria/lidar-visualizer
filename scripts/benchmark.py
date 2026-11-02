@@ -15,11 +15,11 @@ from lidar_viewer.evaluation import confirmed_frames
 
 FRAME_FIELDS = (
     "scenario_id", "source_index", "timestamp_ns", "config_id", "n_points", "n_clusters",
-    "n_singletons", "b3_precision", "runtime_ms",
+    "n_singletons", "b3_precision", "b3_recall", "runtime_ms",
 )
 VESSEL_FIELDS = (
     "scenario_id", "source_index", "config_id", "vessel_id", "n_vessel_points",
-    "n_clusters", "b3_precision",
+    "n_clusters", "b3_precision", "b3_recall",
 )
 
 
@@ -93,6 +93,7 @@ def main(config_path=None):
                         "n_clusters": result.cluster_count,
                         "n_singletons": int(np.count_nonzero(sizes == 1)),
                         "b3_precision": csv_number(scores["vessel_b3_precision"]),
+                        "b3_recall": csv_number(scores["vessel_b3_recall"]),
                         "runtime_ms": result.runtime_s * 1000,
                     })
                     for vessel_id in info["vessel_ids"]:
@@ -104,6 +105,7 @@ def main(config_path=None):
                             "n_vessel_points": int(np.count_nonzero(annotations == vessel_id)),
                             "n_clusters": scores[f"clusters_vessel_{vessel_id}"],
                             "b3_precision": csv_number(scores[f"b3_precision_vessel_{vessel_id}"]),
+                            "b3_recall": csv_number(scores[f"b3_recall_vessel_{vessel_id}"]),
                         })
 
     total_frames = sum(info["frames_evaluated"] for info in scenarios.values())
@@ -127,7 +129,8 @@ def main(config_path=None):
         "measurement_retention": "All non-land points assigned a cluster; DBSCAN noise points are singleton clusters",
         "annotation_handling": "-2 excluded from metrics but retained in clustering input",
         "b3_precision": "mean over annotated vessel points per vessel; frame value is macro-mean over vessels present",
-        "missing_vessel_precision": "blank when no evaluable points from that vessel",
+        "b3_recall": "mean per-vessel point of same-vessel members in its cluster divided by total vessel points; frame value is macro-mean over vessels present",
+        "missing_vessel_scores": "blank when no evaluable points from that vessel",
         "runtime_ms": "one clustering invocation per frame/configuration, excluding input loading and evaluation",
         "configurations": {
             config_id: {"method": name, "parameters": params}
