@@ -6,9 +6,10 @@ from itertools import product
 from pathlib import Path
 
 from .dbscan import dbscan_cluster
+from .bogoslavskyi import bogoslavskyi_cluster
 
 
-METHODS = {"dbscan": dbscan_cluster}
+METHODS = {"dbscan": dbscan_cluster, "bogoslavskyi": bogoslavskyi_cluster}
 
 
 def load_config(path):
@@ -43,7 +44,9 @@ def configured_methods(config):
         if signature in seen:
             raise ValueError(f"Duplicate clustering configuration: {signature}")
         seen.add(signature)
-        prefix = f"{config.METHOD}_{params.get('dimensions', 'default')}"
+        prefix = (f"{config.METHOD}_theta{params['theta_deg']:g}".replace('.', 'p')
+                  if config.METHOD == 'bogoslavskyi'
+                  else f"{config.METHOD}_{params.get('dimensions', 'default')}")
         counts[prefix] += 1
         config_id = f"{prefix}_{counts[prefix]:02d}"
         methods.append((config_id, config.METHOD, params,
