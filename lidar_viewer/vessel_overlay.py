@@ -153,6 +153,17 @@ class VesselOverlay:
             vessels.append(VesselState(directory.name, body, states, identity, ID_TO_NAME[identity]))
         return cls(vessels, buffer_m=buffer_m)
 
+    def center_xyz(self, vessel_index: int, frame_index: int,
+                   lidar_to_piren: np.ndarray, *, bird_eye: bool = False) -> np.ndarray:
+        north, east = self.vessels[vessel_index].states[frame_index, :2]
+        if bird_eye:
+            return np.array([east, north, 0.0])
+        transform = np.asarray(lidar_to_piren, dtype=np.float64)
+        if transform.shape != (4, 4) or not np.isfinite(transform).all():
+            raise ValueError("Invalid lidar_to_piren matrix")
+        piren = np.array([north, east, transform[2, 3], 1.0])
+        return np.linalg.solve(transform, piren)[:3]
+
     def contour_in_piren(self, vessel_index: int, frame_index: int) -> np.ndarray:
         vessel = self.vessels[vessel_index]
         north, east, heading = vessel.states[frame_index]

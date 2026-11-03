@@ -159,6 +159,14 @@ def run_viewer(
                 vis.update_geometry(hull_set)
                 vis.update_geometry(buffer_set)
 
+    def update_follow() -> None:
+        if focused_vessel < 0 or vis is None:
+            return
+        frame = data[current_frame]
+        center = overlay.center_xyz(
+            focused_vessel, current_frame, frame.lidar_to_piren, bird_eye=bird_eye)
+        vis.get_view_control().set_lookat(center)
+
     def load_frame() -> None:
         nonlocal prepared_current, cloud_points
         frame = data[current_frame]
@@ -196,6 +204,7 @@ def run_viewer(
             if vis is not None:
                 vis.update_geometry(cloud)
             update_vessels(current_frame, frame.lidar_to_piren)
+            update_follow()
         if on_frame is not None:
             on_frame(current_frame, prepared)
         if legend is not None:
@@ -243,6 +252,7 @@ def run_viewer(
                 view.convert_from_pinhole_camera_parameters(before_plan, allow_arbitrary=True)
             before_plan = None
             before_point_size = None
+            update_follow()
             print("View: restored previous 3D camera")
         else:
             if data[current_frame].lidar_to_piren is None:
@@ -255,11 +265,16 @@ def run_viewer(
             load_frame()
             reframe()
             plan_camera()
+            update_follow()
             print("View: true North/East bird's-eye (North up, East right)")
         return True
 
     def reset_view(_):
+        nonlocal focused_vessel
         if show_lidar:
+            if focused_vessel >= 0:
+                focused_vessel = -1
+                print("Vessel follow: off")
             reframe()
             if bird_eye:
                 plan_camera()
@@ -268,9 +283,13 @@ def run_viewer(
     def focus_vessel(_):
         nonlocal focused_vessel
         if overlay is None or not overlay.vessels or not show_lidar:
-            print("No vessel trajectories available for focus")
+            print("No vessel trajectories available for follow")
             return False
-        focused_vessel = (focused_vessel + 1) % len(overlay.vessels)
+        focused_vessel += 1
+        if focused_vessel == len(overlay.vessels):
+            focused_vessel = -1
+            print("Vessel follow: off")
+            return False
         frame = data[current_frame]
         if bird_eye:
             hull = list(overlay.outlines_piren(current_frame))[focused_vessel][0]
@@ -278,15 +297,12 @@ def run_viewer(
         else:
             hull = list(overlay.outlines_lidar(
                 current_frame, frame.lidar_to_piren))[focused_vessel][0]
-        hull = np.asarray(hull[:-1], dtype=np.float64)
-        center = hull.mean(axis=0)
-        diameter = float(np.ptp(hull, axis=0).max())
+        diameter = float(np.ptp(np.asarray(hull[:-1]), axis=0).max())
         extent = cloud.get_axis_aligned_bounding_box().get_max_extent()
-        view = vis.get_view_control()
-        view.set_lookat(center)
-        view.set_zoom(min(0.8, (diameter + 2.0) / max(extent, 1.0)))
-        print(f"Focused vessel {overlay.vessels[focused_vessel].vessel_id}: "
-              f"{overlay.vessels[focused_vessel].kind}")
+        update_follow()
+        vis.get_view_control().set_zoom(min(0.8, (diameter + 2.0) / max(extent, 1.0)))
+        print(f"Following vessel {overlay.vessels[focused_vessel].vessel_id}: "
+              f"{overlay.vessels[focused_vessel].kind} (F: next / off)")
         return False
 
     def navigation_key(direction, depth_in_plan=False):
