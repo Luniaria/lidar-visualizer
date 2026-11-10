@@ -95,8 +95,14 @@ class CameraViewer:
             if not self.stereo.set_timestamp(timestamp):
                 raise RuntimeError("Camera timestamp lookup failed")
             image_rgb = self.stereo.get_left_image()
-            image_rgb = (image_rgb.astype(np.float32) * 127.0 / 255.0
-                         + 128.0).astype(np.uint8)
+
+            image = image_rgb.astype(np.float32)
+
+            contrast = 1.18
+            brightness = 0.92
+
+            image = (image - 127.5) * contrast + 127.5
+            image_rgb = np.clip(image * brightness, 0, 255).astype(np.uint8)
             if len(scan.xyz):
                 camera_xyz = self.multiply(self.transform, scan.xyz)
                 pixels, visible = self.stereo.project_onto_image(camera_xyz)
