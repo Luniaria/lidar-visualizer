@@ -19,7 +19,7 @@ SCHEMA = "mut-point-annotations-v2"
 STATES = ("unreviewed", "in_progress", "complete")
 VESSEL_COLORS = np.array([
     [1.0, 0.08, 0.56],
-    [1.0, 0.24, 0.10],
+    [0.00, 0.80, 0.85],
     [0.75, 0.18, 1.0],
     [0.12, 1.0, 0.45],
 ], dtype=np.float64)

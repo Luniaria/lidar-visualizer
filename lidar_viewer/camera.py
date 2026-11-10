@@ -98,8 +98,8 @@ class CameraViewer:
 
             image = image_rgb.astype(np.float32)
 
-            contrast = 1.18
-            brightness = 0.92
+            contrast = 1.10
+            brightness = 1.00
 
             image = (image - 127.5) * contrast + 127.5
             image_rgb = np.clip(image * brightness, 0, 255).astype(np.uint8)

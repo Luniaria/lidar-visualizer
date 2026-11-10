@@ -207,26 +207,68 @@ class VesselOverlay:
                 contours.append(lidar[:, :3])
             yield tuple(contours)
 
-    def prisms_lidar(self, frame_index: int, lidar_to_piren: np.ndarray,
-                     height_m: float = 8.0):
+    def prisms_lidar(
+        self,
+        frame_index: int,
+        lidar_to_piren: np.ndarray,
+        height_m: float = 8.0,
+        z_bounds=None,   # list like [(z0, z1), ...] in PIREN z
+        forward_offsets_m=None,  # optional display-only offsets by vessel ID
+    ):
         transform = np.asarray(lidar_to_piren, dtype=np.float64)
         if transform.shape != (4, 4) or not np.isfinite(transform).all():
             raise ValueError("Invalid lidar_to_piren matrix")
         if not np.isfinite(height_m) or height_m <= 0:
             raise ValueError("Prism height must be positive and finite")
+
         inverse = np.linalg.inv(transform)
-        depth = transform[2, 3]
+        default_z = float(transform[2, 3])
+
         for i in range(len(self.vessels)):
             hull = self.contour_in_piren(i, frame_index)[:-1]
+            # Preserve the model footprint; translate its displayed 3D contour
+            # along the vessel's GNSS heading only when explicitly requested.
+            shift_m = (0.0 if forward_offsets_m is None else
+                       float(forward_offsets_m.get(self.vessels[i].vessel_id, 0.0)))
+            if not np.isfinite(shift_m):
+                raise ValueError("Display-only vessel offset must be finite")
+            if shift_m:
+                heading = float(self.vessels[i].states[frame_index, 2])
+                hull = hull + shift_m * np.array([np.cos(heading), np.sin(heading)])
             n = len(hull)
+
+            if z_bounds is not None:
+                if i >= len(z_bounds) or z_bounds[i] is None:
+                    # Known annotation set, but no vessel returns in this frame.
+                    # Do not show a fabricated fixed-height prism.
+                    yield None, None
+                    continue
+                z0, z1 = z_bounds[i]
+            else:
+                z0 = default_z - height_m / 2
+                z1 = default_z + height_m / 2
+
+            if z1 <= z0:
+                z1 = z0 + 0.1
+
             layers = []
-            for d in (depth - height_m / 2, depth + height_m / 2):
-                points = np.column_stack((hull, np.full(n, d), np.ones(n)))
+            for z in (z0, z1):
+                points = np.column_stack((hull, np.full(n, z), np.ones(n)))
                 layers.append((points @ inverse.T)[:, :3])
+
             coords = np.vstack(layers)
-            indices = np.arange(n, dtype=np.int32)
-            edges = [np.column_stack((indices, (indices + 1) % n)),
-                     np.column_stack((indices + n, (indices + 1) % n + n))]
-            supports = np.unique(np.linspace(0, n - 1, min(n, 12), dtype=np.int32))
-            edges.append(np.column_stack((supports, supports + n)))
-            yield coords, np.vstack(edges)
+
+            idx = np.arange(n, dtype=np.int32)
+
+            # bottom contour
+            bottom_edges = np.column_stack((idx, np.roll(idx, -1)))
+            # top contour
+            top_edges = bottom_edges + n
+            # Only 6 evenly spaced vertical supports
+            supports = np.unique(
+                np.linspace(0, n - 1, 6, dtype=np.int32)
+            )
+            side_edges = np.column_stack((supports, supports + n))
+
+            edges = np.vstack((bottom_edges, top_edges, side_edges))
+            yield coords, edges

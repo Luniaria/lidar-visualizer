@@ -4,15 +4,35 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 
-from .annotation import AnnotationStore
+from .annotation import AnnotationStore, scan_hash
 from .vessel_ids import ID_TO_NAME
 from .annotation_edit import AnnotationEditor, ScreenSelection, pinhole_pixels
 from .plan import planar_xyz
 from .vessel_overlay import VesselOverlay
 from .points import PreparedScan, VISIBILITY_MODES, display_scan, prepare_frame
+
+KAYAK_CONTOUR_FORWARD_M = 0.30
+
+
+def sensor_facing_side_front(lidar_to_piren, vessel_ne, heading):
+    """Return an Open3D front vector for the LiDAR-facing vessel side.
+
+    Open3D's ``front`` points from the look-at target toward the virtual
+    camera. This function uses the LiDAR origin from the frame transform to
+    choose the correct side, keeping the view perpendicular to vessel heading.
+    """
+    transform = np.asarray(lidar_to_piren, dtype=np.float64)
+    c, s = np.cos(heading), np.sin(heading)
+    lateral_piren = np.array([-s, c, 0.0], dtype=np.float64)
+    lidar_ne = transform[:2, 3]
+    if np.dot(lidar_ne - np.asarray(vessel_ne), lateral_piren[:2]) < 0.0:
+        lateral_piren = -lateral_piren
+    front = np.linalg.solve(transform[:3, :3], lateral_piren)
+    return front / np.linalg.norm(front)
 
 LEFT_ARROW, RIGHT_ARROW = 263, 262
 KEYS = {
@@ -23,6 +43,7 @@ KEYS = {
     "x": ord("X"), "o": ord("O"), "h": ord("H"),
     "y": ord("Y"), "c": ord("C"), "g": ord("G"), "enter": 257,
     "point_1": ord("1"), "point_2": ord("2"), "point_3": ord("3"),
+    "measure": ord("5"), "side": ord("4"),
     "prev_config": ord(","), "next_config": ord("."),
 }
 
@@ -73,6 +94,7 @@ def run_viewer(
     color_index = 0
     visibility_index = 0
     bird_eye = False
+    side_view = False
     before_plan = None
     before_point_size = None
     focused_vessel = -1
@@ -88,6 +110,9 @@ def run_viewer(
     annotations = None
     editor = None
     mouse_edit = False
+    measuring = False
+    measured_indices = []
+    measurement_markers = []
     selection_3d = ScreenSelection()
     last_mouse = (0.0, 0.0)
     prepared_current = None
@@ -98,7 +123,7 @@ def run_viewer(
         cloud = o3d.geometry.PointCloud()
         if overlay is not None:
             print("GNSS vessel outlines: " + ", ".join(v.name for v in overlay.vessels))
-            print(f"Hull: bright prism | {overlay.buffer_m:g} m buffer: dim | P: show/hide")
+            print("Vessel contours: annotation-fitted heights when available | P: show/hide")
             for i, vessel in enumerate(overlay.vessels, 1):
                 print(f"  vessel ID {vessel.vessel_id}: {vessel.kind} [{vessel.name}]")
             for vessel in overlay.vessels:
@@ -135,8 +160,17 @@ def run_viewer(
                 if transform is None:
                     raise ValueError("Vessel outlines require frames/lidar_to_piren")
                 outlines = overlay.outlines_lidar(frame_index, transform)
-                prisms = list(overlay.prisms_lidar(frame_index, transform,
-                                                    vessel_prism_height_m))
+                z_bounds = annotated_vessel_z_bounds(frame_index)
+                prisms = list(
+                    overlay.prisms_lidar(
+                        frame_index, transform, vessel_prism_height_m,
+                        z_bounds=z_bounds,
+                        forward_offsets_m=(
+                            {2: KAYAK_CONTOUR_FORWARD_M}
+                            if z_bounds is not None else None
+                        ),
+                    )
+                )
         else:
             outlines = [(None, None)] * len(vessel_lines)
             prisms = None
@@ -154,13 +188,107 @@ def run_viewer(
                 set_line(hull_set, coords, bright, edges)
             else:
                 set_line(hull_set, hull, bright)
-            set_line(buffer_set, buffered if overlay.buffer_m > 0 else None, dim)
+            set_line(buffer_set, None, dim)
             if vis is not None:
                 vis.update_geometry(hull_set)
                 vis.update_geometry(buffer_set)
 
+    def saved_vessel_labels(frame_index, frame):
+        """Read current-frame annotations even when the editor is not active.
+
+        Unlike AnnotationStore.get(), this never creates or changes annotations.
+        """
+        if editor is not None and editor.index == frame_index and editor.labels is not None:
+            return editor.labels
+
+        def read_labels(h5):
+            ds = h5.get(f"labels/{frame.source_index}")
+            if ds is None:
+                return None
+            if (tuple(ds.shape) != frame.valid_return.shape
+                    or int(ds.attrs.get("timestamp_ns", -1)) != frame.timestamp_ns
+                    or ds.attrs.get("scan_sha256") != scan_hash(frame)):
+                raise ValueError(
+                    f"Saved vessel annotations do not match LiDAR frame "
+                    f"{frame.source_index}"
+                )
+            return ds[:]
+
+        if annotations is not None:
+            return read_labels(annotations.file)
+        if not hasattr(data, "path"):
+            return None
+        path = (Path(annotations_path) if annotations_path is not None
+                else Path(data.path).with_suffix(".annotations.h5"))
+        if not path.is_file():
+            return None
+        import h5py
+        with h5py.File(path, "r") as h5:
+            return read_labels(h5)
+
+    def annotated_vessel_z_bounds(frame_index):
+        """Return min/max PIREN z for *each* annotated vessel in this frame."""
+        if overlay is None:
+            return None
+        frame = data[frame_index]
+        labels = saved_vessel_labels(frame_index, frame)
+        if labels is None:
+            return None  # No annotations: retain the existing default outline.
+
+        xyz = np.asarray(frame.xyz, dtype=np.float64)
+        valid = (np.asarray(frame.valid_return, dtype=bool)
+                 & np.isfinite(xyz).all(axis=-1))
+        z_piren = xyz @ frame.lidar_to_piren[2, :3] + frame.lidar_to_piren[2, 3]
+
+        bounds = []
+        for vessel in overlay.vessels:
+            mask = valid & (labels == vessel.vessel_id)
+            if not np.any(mask):
+                # Avoid an arbitrary 8-m-high kayak when this frame has no
+                # annotated returns for that vessel.
+                bounds.append(None)
+                continue
+            z = z_piren[mask]
+            z0, z1 = float(np.min(z)), float(np.max(z))
+            bounds.append((z0, max(z1, z0 + 0.1)))
+        return bounds
+
+
+    def side_elevation_camera() -> None:
+        """Look side-on from the LiDAR-facing side of the vessel."""
+        if vis is None or overlay is None or not overlay.vessels:
+            return
+        frame = data[current_frame]
+        transform = frame.lidar_to_piren
+        if transform is None:
+            return
+        idx = focused_vessel if focused_vessel >= 0 else 0
+        vessel = overlay.vessels[idx]
+        north, east, heading = vessel.states[current_frame]
+        front = sensor_facing_side_front(transform, (north, east), heading)
+        rotation = np.asarray(transform[:3, :3], dtype=np.float64)
+        up = np.linalg.solve(rotation, np.array([0.0, 0.0, -1.0]))
+        up -= front * np.dot(up, front)
+        up /= np.linalg.norm(up)
+
+        z_bounds = annotated_vessel_z_bounds(current_frame)
+        z_ref = float(transform[2, 3])
+        if z_bounds is not None and z_bounds[idx] is not None:
+            z_ref = float(sum(z_bounds[idx]) / 2.0)
+        target = np.array([north, east, z_ref, 1.0], dtype=np.float64)
+        target_lidar = np.linalg.solve(transform, target)[:3]
+        view = vis.get_view_control()
+        view.set_front(front.tolist())
+        view.set_up(up.tolist())
+        view.set_lookat(target_lidar.tolist())
+
     def update_follow() -> None:
-        if focused_vessel < 0 or vis is None:
+        if vis is None:
+            return
+        if side_view:
+            side_elevation_camera()
+            return
+        if focused_vessel < 0:
             return
         frame = data[current_frame]
         center = overlay.center_xyz(
@@ -169,6 +297,7 @@ def run_viewer(
 
     def load_frame() -> None:
         nonlocal prepared_current, cloud_points
+        clear_measurement()
         frame = data[current_frame]
         cluster_summary = None
         if clustering_enabled:
@@ -239,9 +368,10 @@ def run_viewer(
         view.set_zoom(0.78)
 
     def toggle_plan(_):
-        nonlocal bird_eye, before_plan, before_point_size
+        nonlocal bird_eye, side_view, before_plan, before_point_size
         if not show_lidar:
             return False
+        side_view = False
         view = vis.get_view_control()
         if bird_eye:
             bird_eye = False
@@ -270,14 +400,33 @@ def run_viewer(
         return True
 
     def reset_view(_):
-        nonlocal focused_vessel
+        nonlocal focused_vessel, side_view
         if show_lidar:
+            side_view = False
             if focused_vessel >= 0:
                 focused_vessel = -1
                 print("Vessel follow: off")
             reframe()
             if bird_eye:
                 plan_camera()
+        return False
+
+    def side_elevation(_):
+        nonlocal side_view
+        if not show_lidar or vis is None:
+            return False
+        if overlay is None or not overlay.vessels:
+            print("Side elevation requires GNSS vessel trajectories")
+            return False
+        if data[current_frame].lidar_to_piren is None:
+            print("Side elevation requires frames/lidar_to_piren")
+            return False
+        if bird_eye:
+            toggle_plan(None)  # Return from flattened BEV to original 3D points.
+        side_view = True
+        side_elevation_camera()
+        vessel = overlay.vessels[focused_vessel if focused_vessel >= 0 else 0]
+        print(f"Side elevation: {vessel.kind} (press F to select vessel, R to reset)")
         return False
 
     def focus_vessel(_):
@@ -345,6 +494,9 @@ def run_viewer(
 
     def toggle_play(_):
         nonlocal playing, last_frame_time
+        if measuring:
+            print("Press 5 to exit height measurement mode before playing")
+            return False
         playing = not playing
         last_frame_time = time.monotonic()
         return False
@@ -371,13 +523,15 @@ def run_viewer(
         if not show_lidar or vis is None:
             return
         mouse_edit = bool(enabled)
-        vis.register_mouse_button_callback(on_3d_button if mouse_edit else None)
-        vis.register_mouse_move_callback(on_3d_move if mouse_edit else None)
+        vis.register_mouse_button_callback(on_3d_button if (measuring or mouse_edit) else None)
+        vis.register_mouse_move_callback(on_3d_move if (measuring or mouse_edit) else None)
         selection_3d.reset()
         print("3D mouse: " + ("annotation selection" if mouse_edit else "normal navigation"))
 
     def toggle_annotations(_):
         nonlocal annotation_mode, annotations, editor, playing, current_frame, clustering_enabled
+        if measuring:
+            set_measurement_mode(False)
         if overlay is None:
             print("Annotation proposals require GNSS vessel trajectories")
             return False
@@ -433,6 +587,9 @@ def run_viewer(
         return True
 
     def toggle_mouse(_):
+        if measuring:
+            print("Press 5 to exit height measurement mode before editing annotations")
+            return False
         if not annotation_mode or not show_lidar:
             print("Press N to enable annotations first")
             return False
@@ -522,7 +679,11 @@ def run_viewer(
         return True
 
     def on_3d_button(_, button, action, mods):
-        if not mouse_edit or button != 0 or editor is None:
+        if button != 0:
+            return False
+        if measuring:
+            return pick_height_measurement() if action == 1 else False
+        if not mouse_edit or editor is None:
             return False
         if action == 1:
             selection_3d.press(editor.tool, *last_mouse)
@@ -583,13 +744,14 @@ def run_viewer(
     actions = {
         "left": previous_frame, "right": next_frame, "space": toggle_play,
         "b": toggle_plan, "r": reset_view, "f": focus_vessel, "i": cycle_color,
+        "side": side_elevation,
         "l": cycle_visibility, "p": toggle_vessels, "n": toggle_annotations,
         "m": toggle_mouse, "t": choose_tool, "v": next_vessel,
         "x": choose_label(-2), "o": choose_label(0), "h": choose_label(-1),
         "y": undo, "c": toggle_clustering, "g": confirm_frame, "enter": finish_polygon,
         "prev_config": cycle_cluster_config(-1), "next_config": cycle_cluster_config(1),
         "point_1": point_size(1), "point_2": point_size(2),
-        "point_3": point_size(3),
+        "point_3": point_size(3), "measure": toggle_measurement,
     }
 
     def animate(_=None):
