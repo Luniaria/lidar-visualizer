@@ -43,7 +43,7 @@ KEYS = {
     "x": ord("X"), "o": ord("O"), "h": ord("H"),
     "y": ord("Y"), "c": ord("C"), "g": ord("G"), "enter": 257,
     "point_1": ord("1"), "point_2": ord("2"), "point_3": ord("3"),
-    "measure": ord("5"), "side": ord("4"),
+    "side": ord("4"),
     "prev_config": ord(","), "next_config": ord("."),
 }
 
@@ -110,9 +110,6 @@ def run_viewer(
     annotations = None
     editor = None
     mouse_edit = False
-    measuring = False
-    measured_indices = []
-    measurement_markers = []
     selection_3d = ScreenSelection()
     last_mouse = (0.0, 0.0)
     prepared_current = None
@@ -297,7 +294,6 @@ def run_viewer(
 
     def load_frame() -> None:
         nonlocal prepared_current, cloud_points
-        clear_measurement()
         frame = data[current_frame]
         cluster_summary = None
         if clustering_enabled:
@@ -494,9 +490,6 @@ def run_viewer(
 
     def toggle_play(_):
         nonlocal playing, last_frame_time
-        if measuring:
-            print("Press 5 to exit height measurement mode before playing")
-            return False
         playing = not playing
         last_frame_time = time.monotonic()
         return False
@@ -523,15 +516,13 @@ def run_viewer(
         if not show_lidar or vis is None:
             return
         mouse_edit = bool(enabled)
-        vis.register_mouse_button_callback(on_3d_button if (measuring or mouse_edit) else None)
-        vis.register_mouse_move_callback(on_3d_move if (measuring or mouse_edit) else None)
+        vis.register_mouse_button_callback(on_3d_button if mouse_edit else None)
+        vis.register_mouse_move_callback(on_3d_move if mouse_edit else None)
         selection_3d.reset()
         print("3D mouse: " + ("annotation selection" if mouse_edit else "normal navigation"))
 
     def toggle_annotations(_):
         nonlocal annotation_mode, annotations, editor, playing, current_frame, clustering_enabled
-        if measuring:
-            set_measurement_mode(False)
         if overlay is None:
             print("Annotation proposals require GNSS vessel trajectories")
             return False
@@ -587,9 +578,6 @@ def run_viewer(
         return True
 
     def toggle_mouse(_):
-        if measuring:
-            print("Press 5 to exit height measurement mode before editing annotations")
-            return False
         if not annotation_mode or not show_lidar:
             print("Press N to enable annotations first")
             return False
@@ -681,8 +669,6 @@ def run_viewer(
     def on_3d_button(_, button, action, mods):
         if button != 0:
             return False
-        if measuring:
-            return pick_height_measurement() if action == 1 else False
         if not mouse_edit or editor is None:
             return False
         if action == 1:
@@ -751,7 +737,7 @@ def run_viewer(
         "y": undo, "c": toggle_clustering, "g": confirm_frame, "enter": finish_polygon,
         "prev_config": cycle_cluster_config(-1), "next_config": cycle_cluster_config(1),
         "point_1": point_size(1), "point_2": point_size(2),
-        "point_3": point_size(3), "measure": toggle_measurement,
+        "point_3": point_size(3),
     }
 
     def animate(_=None):
