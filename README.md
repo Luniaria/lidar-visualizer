@@ -1,4 +1,4 @@
-# LiDAR clustering and visualization
+# LiDAR visualizer
 
 View and annotate MUT LiDAR scans and compare clustering methods. Requires preprocessing of dataset provided by M. Baerveldt.
 
