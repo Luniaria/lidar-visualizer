@@ -1,16 +1,6 @@
 # LiDAR clustering and visualization
 
-View and annotate MUT LiDAR scans and compare clustering methods. Requires preprocessing of dataset by M. Baerveldt.
-
-## Overview
-
-| Directory | Contents |
-| --- | --- |
-| `lidar_viewer/` | 3D viewer, camera projection and vessel annotations |
-| `clustering/` | Clustering methods and evaluation metrics |
-| `configs/` | Recording paths and experiment parameters |
-| `scripts/`, `plots/` | Benchmarks, comparisons and figures |
-| `results/reference/` | Earlier DBSCAN and FLIC results |
+View and annotate MUT LiDAR scans and compare clustering methods. Requires preprocessing of dataset provided by M. Baerveldt.
 
 ## Setup
 
