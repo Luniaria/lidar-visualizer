@@ -11,6 +11,7 @@ import numpy as np
 from .annotation import AnnotationStore, scan_hash
 from .vessel_ids import ID_TO_NAME
 from .annotation_edit import AnnotationEditor, ScreenSelection, pinhole_pixels
+from .measurement import pick_return, piren_z
 from .plan import planar_xyz
 from .vessel_overlay import VesselOverlay
 from .points import PreparedScan, VISIBILITY_MODES, display_scan, prepare_frame
@@ -43,7 +44,7 @@ KEYS = {
     "x": ord("X"), "o": ord("O"), "h": ord("H"),
     "y": ord("Y"), "c": ord("C"), "g": ord("G"), "enter": 257,
     "point_1": ord("1"), "point_2": ord("2"), "point_3": ord("3"),
-    "side": ord("4"),
+    "side": ord("4"), "height": ord("5"),
     "prev_config": ord(","), "next_config": ord("."),
 }
 
@@ -110,6 +111,8 @@ def run_viewer(
     annotations = None
     editor = None
     mouse_edit = False
+    measuring = False
+    height_picks = []
     selection_3d = ScreenSelection()
     last_mouse = (0.0, 0.0)
     prepared_current = None
@@ -292,8 +295,14 @@ def run_viewer(
             focused_vessel, current_frame, frame.lidar_to_piren, bird_eye=bird_eye)
         vis.get_view_control().set_lookat(center)
 
+    def clear_height_picks():
+        for marker, _ in height_picks:
+            vis.remove_geometry(marker, reset_bounding_box=False)
+        height_picks.clear()
+
     def load_frame() -> None:
         nonlocal prepared_current, cloud_points
+        clear_height_picks()
         frame = data[current_frame]
         cluster_summary = None
         if clustering_enabled:
@@ -323,7 +332,8 @@ def run_viewer(
                 xyz = planar_xyz(prepared.xyz, frame.lidar_to_piren)
             else:
                 xyz = prepared.xyz
-            cloud_points = np.asarray(xyz, dtype=np.float64)
+            # Clustering inputs are read-only. Open3D needs a writable buffer.
+            cloud_points = np.require(xyz, dtype=np.float64, requirements=["C", "W"])
             cloud.points = o3d.utility.Vector3dVector(cloud_points)
             cloud.colors = o3d.utility.Vector3dVector(prepared.colors)
             if vis is not None:
@@ -511,6 +521,43 @@ def run_viewer(
         print("GNSS vessel outlines: " + ("visible" if show_vessels else "hidden"))
         return True
 
+    def toggle_height(_):
+        nonlocal measuring, playing
+        if annotation_mode:
+            print("Leave annotation mode before measuring height")
+            return False
+        if not measuring and data[current_frame].lidar_to_piren is None:
+            print("Height measurement requires frames/lidar_to_piren")
+            return False
+        playing = False
+        measuring = not measuring
+        clear_height_picks()
+        vis.register_mouse_button_callback(on_3d_button if measuring else None)
+        vis.register_mouse_move_callback(on_3d_move if measuring else None)
+        print("HEIGHT MEASUREMENT ON | Click two returns" if measuring else "HEIGHT MEASUREMENT OFF")
+        return True
+
+    def measure_height():
+        params = vis.get_view_control().convert_to_pinhole_camera_parameters()
+        i = pick_return(cloud_points, params, last_mouse)
+        if i is None:
+            return False
+        frame = data[current_frame]
+        xyz = prepared_current.xyz[i]
+        ring = frame.ring[prepared_current.row_indices[i], prepared_current.column_indices[i]]
+        z = piren_z(xyz, frame.lidar_to_piren)
+        if len(height_picks) == 2:
+            clear_height_picks()
+        marker = o3d.geometry.TriangleMesh.create_sphere(radius=0.04)
+        marker.translate(cloud_points[i])
+        marker.paint_uniform_color([0, 0, 1] if height_picks else [1, 0, 0])
+        vis.add_geometry(marker, reset_bounding_box=False)
+        height_picks.append((marker, z))
+        print(f"ring {ring} | LiDAR XYZ {xyz} | PIREN z {z:.3f} m")
+        if len(height_picks) == 2:
+            print(f"VERTICAL SEPARATION: {abs(z - height_picks[0][1]):.3f} m")
+        return True
+
     def set_mouse_edit(enabled):
         nonlocal mouse_edit
         if not show_lidar or vis is None:
@@ -526,6 +573,8 @@ def run_viewer(
         if overlay is None:
             print("Annotation proposals require GNSS vessel trajectories")
             return False
+        if measuring:
+            toggle_height(None)
         new_session = annotations is None
         if annotations is None:
             from pathlib import Path
@@ -669,6 +718,8 @@ def run_viewer(
     def on_3d_button(_, button, action, mods):
         if button != 0:
             return False
+        if measuring:
+            return measure_height() if action == 1 else False
         if not mouse_edit or editor is None:
             return False
         if action == 1:
@@ -730,7 +781,7 @@ def run_viewer(
     actions = {
         "left": previous_frame, "right": next_frame, "space": toggle_play,
         "b": toggle_plan, "r": reset_view, "f": focus_vessel, "i": cycle_color,
-        "side": side_elevation,
+        "side": side_elevation, "height": toggle_height,
         "l": cycle_visibility, "p": toggle_vessels, "n": toggle_annotations,
         "m": toggle_mouse, "t": choose_tool, "v": next_vessel,
         "x": choose_label(-2), "o": choose_label(0), "h": choose_label(-1),

@@ -1,3 +1,9 @@
+"""Fast LiDAR Image Clustering (Hasecke et al., 2020).
+
+The six- and fourteen-map sampling patterns approximate the published layouts.
+The reflectivity criteria are adaptations for this study.
+"""
+
 import numpy as np
 from scipy import ndimage
 from scipy.sparse import csr_matrix
@@ -181,7 +187,6 @@ def flic_weighted_cluster(data: ClusterInput, *, distance_m: float = 0.3,
     """Scan-structured, fixed threshold in scaled XYZ–reflectivity feature space.
 
     Edge accepted iff ||p_i-p_j||² + (scale * (R_i-R_j))² < distance_m².
-    A NEW scan-structured 4D adaptation, not the published FLIC or Vilariño.
     """
     return flic_cluster(data, distance_m=distance_m, map_connections=map_connections,
                         reflectivity_scale=reflectivity_scale)

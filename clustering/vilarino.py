@@ -7,7 +7,7 @@ intersection (Sec. 4).
 
 Explicit adaptations: Ouster reflectivity in place of intensity; exact
 SciPy kNN rather than FLANN's approximate search; optional scan4 graph.
-See README for provenance and parameter/units caveats.
+The calibration parameter K is in units of squared feature distance.
 """
 
 from __future__ import annotations

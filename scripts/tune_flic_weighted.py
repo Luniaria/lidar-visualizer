@@ -6,9 +6,7 @@ reports unchanged configs on the last 25 frames. Consecutive frames remain
 correlated and do not constitute an independent scene-level test.
 """
 from __future__ import annotations
-import csv
 import json
-import os
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -21,15 +19,15 @@ sys.path.insert(0, str(ROOT))
 from clustering.core import make_cluster_input
 from clustering.experiments import load_config, configured_methods
 from clustering.metrics import vessel_metrics
+from configs.common import RESULTS_DIR, dataset_paths
 from lidar_viewer.evaluation import confirmed_frames
 
 
 def main():
-    lidar = Path(os.environ.get('LIDAR_H5', '/mnt/data/lidar(6).h5'))
-    ann = Path(os.environ.get('LIDAR_ANNOTATIONS_H5', '/mnt/data/lidar.annotations(1).h5'))
-    if not lidar.exists() or not ann.exists():
-        raise FileNotFoundError('Set LIDAR_H5 and LIDAR_ANNOTATIONS_H5 to available datasets')
-    out = ROOT / 'results' / 'flic_high_precision_study'
+    lidar, ann = dataset_paths("scenario_1")
+    if not lidar.is_file() or ann is None or not ann.is_file():
+        raise FileNotFoundError("Check the LiDAR and annotation paths for scenario_1 in configs/common.py")
+    out = RESULTS_DIR / "flic_high_precision_study"
     out.mkdir(parents=True, exist_ok=True)
     configs = [('geometric', 'flic_high_precision_tuning.py'),
                ('4D-weighted', 'flic_weighted_tuning.py')]

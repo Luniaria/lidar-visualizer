@@ -4,8 +4,8 @@
   "created_at_utc": "2026-11-02T10:41:58.529557+00:00",
   "scenarios": {
     "scenario_1": {
-      "lidar_h5": "/home/emma/dev/Data_Processing_EOT/exports/2024-07-19-09-39-59/lidar.h5",
-      "annotations_h5": "/home/emma/dev/Data_Processing_EOT/exports/2024-07-19-09-39-59/lidar.annotations.h5",
+      "lidar_h5": "2024-07-19-09-39-59/lidar.h5",
+      "annotations_h5": "2024-07-19-09-39-59/lidar.annotations.h5",
       "source_sequence": "2024-07-19-09-39-59",
       "vessels": {
         "1": "day cruiser",

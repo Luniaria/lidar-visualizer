@@ -1,10 +1,10 @@
-numpy
 h5py
+matplotlib
+numpy
 open3d
 opencv-python
 pandas
 pyarrow
-scipy
-shapely
 scikit-learn
-matplotlib
+scipy
+shapely>=2

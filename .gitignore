@@ -1,5 +1,7 @@
 .venv/
-.ruff_cache/
 __pycache__/
+*.py[cod]
 .pytest_cache/
-*.pyc
+/data/
+/results/*
+!/results/reference/
