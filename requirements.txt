@@ -7,3 +7,4 @@ pyarrow
 scipy
 shapely
 scikit-learn
+matplotlib

@@ -8,7 +8,7 @@ import numpy as np
 
 from clustering.core import make_cluster_input, run_cluster
 from clustering.experiments import configured_methods, load_config
-from clustering.metrics import vessel_metrics
+from clustering.metrics import vessel_metrics, vessel_cluster_composition
 from configs import common
 from lidar_viewer.evaluation import confirmed_frames
 
@@ -16,6 +16,11 @@ from lidar_viewer.evaluation import confirmed_frames
 FRAME_FIELDS = (
     "scenario_id", "source_index", "timestamp_ns", "config_id", "n_points", "n_clusters",
     "n_singletons", "b3_precision", "b3_recall", "runtime_ms",
+)
+CLUSTER_FIELDS = (
+    "scenario_id", "source_index", "config_id", "vessel_id", "cluster_id",
+    "n_cluster_points", "n_scored_points", "n_vessel_points", "n_background_points",
+    "n_other_vessel_points", "n_ambiguous_points", "vessel_purity",
 )
 VESSEL_FIELDS = (
     "scenario_id", "source_index", "config_id", "vessel_id", "n_vessel_points",
@@ -69,7 +74,10 @@ def main(config_path=None):
 
     output.mkdir(parents=True)
     with (output / "frame_metrics.csv").open("w", newline="") as frame_file, \
-         (output / "vessel_metrics.csv").open("w", newline="") as vessel_file:
+         (output / "vessel_metrics.csv").open("w", newline="") as vessel_file, \
+         (output / "cluster_contamination.csv").open("w", newline="") as cluster_file:
+        cluster_writer = csv.DictWriter(cluster_file, fieldnames=CLUSTER_FIELDS)
+        cluster_writer.writeheader()
         frames = csv.DictWriter(frame_file, fieldnames=FRAME_FIELDS)
         vessels = csv.DictWriter(vessel_file, fieldnames=VESSEL_FIELDS)
         frames.writeheader()
@@ -96,6 +104,15 @@ def main(config_path=None):
                         "b3_recall": csv_number(scores["vessel_b3_recall"]),
                         "runtime_ms": result.runtime_s * 1000,
                     })
+                    for composition in vessel_cluster_composition(
+                        result.labels, annotations, info["vessel_ids"]
+                    ):
+                        cluster_writer.writerow({
+                            "scenario_id": scenario_id,
+                            "source_index": gt.source_index,
+                            "config_id": config_id,
+                            **composition,
+                        })
                     for vessel_id in info["vessel_ids"]:
                         vessels.writerow({
                             "scenario_id": scenario_id,
@@ -126,8 +143,9 @@ def main(config_path=None):
         "frames_evaluated": total_frames,
         "runs": total_frames * len(methods),
         "non_land_selection": "valid_return & range_keep & finite(xyz) & (environment_class == 2)",
-        "measurement_retention": "All non-land points assigned a cluster; DBSCAN noise points are singleton clusters",
+        "measurement_retention": "All selected non-land points assigned a cluster; isolated/noise points are retained",
         "annotation_handling": "-2 excluded from metrics but retained in clustering input",
+        "cluster_contamination": "vessel-associated cluster compositions; ambiguous points excluded from purity denominator",
         "b3_precision": "mean over annotated vessel points per vessel; frame value is macro-mean over vessels present",
         "b3_recall": "mean per-vessel point of same-vessel members in its cluster divided by total vessel points; frame value is macro-mean over vessels present",
         "missing_vessel_scores": "blank when no evaluable points from that vessel",

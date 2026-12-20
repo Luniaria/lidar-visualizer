@@ -1,0 +1,123 @@
+{
+  "experiment": "dbscan_baseline",
+  "config_file": "configs/dbscan.py",
+  "created_at_utc": "2026-11-02T10:41:58.529557+00:00",
+  "scenarios": {
+    "scenario_1": {
+      "lidar_h5": "/home/emma/dev/Data_Processing_EOT/exports/2024-07-19-09-39-59/lidar.h5",
+      "annotations_h5": "/home/emma/dev/Data_Processing_EOT/exports/2024-07-19-09-39-59/lidar.annotations.h5",
+      "source_sequence": "2024-07-19-09-39-59",
+      "vessels": {
+        "1": "day cruiser",
+        "2": "kayak"
+      },
+      "frames_evaluated": 50
+    }
+  },
+  "frames_evaluated": 50,
+  "runs": 600,
+  "non_land_selection": "valid_return & range_keep & finite(xyz) & (environment_class == 2)",
+  "measurement_retention": "All non-land points assigned a cluster; DBSCAN noise points are singleton clusters",
+  "annotation_handling": "-2 excluded from metrics but retained in clustering input",
+  "b3_precision": "mean over annotated vessel points per vessel; frame value is macro-mean over vessels present",
+  "missing_vessel_precision": "blank when no evaluable points from that vessel",
+  "runtime_ms": "one clustering invocation per frame/configuration, excluding input loading and evaluation",
+  "configurations": {
+    "dbscan_xy_01": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xy",
+        "eps": 0.25,
+        "min_samples": 3
+      }
+    },
+    "dbscan_xy_02": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xy",
+        "eps": 0.25,
+        "min_samples": 5
+      }
+    },
+    "dbscan_xy_03": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xy",
+        "eps": 0.4,
+        "min_samples": 3
+      }
+    },
+    "dbscan_xy_04": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xy",
+        "eps": 0.4,
+        "min_samples": 5
+      }
+    },
+    "dbscan_xy_05": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xy",
+        "eps": 0.6,
+        "min_samples": 3
+      }
+    },
+    "dbscan_xy_06": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xy",
+        "eps": 0.6,
+        "min_samples": 5
+      }
+    },
+    "dbscan_xyz_01": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xyz",
+        "eps": 0.25,
+        "min_samples": 3
+      }
+    },
+    "dbscan_xyz_02": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xyz",
+        "eps": 0.25,
+        "min_samples": 5
+      }
+    },
+    "dbscan_xyz_03": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xyz",
+        "eps": 0.4,
+        "min_samples": 3
+      }
+    },
+    "dbscan_xyz_04": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xyz",
+        "eps": 0.4,
+        "min_samples": 5
+      }
+    },
+    "dbscan_xyz_05": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xyz",
+        "eps": 0.6,
+        "min_samples": 3
+      }
+    },
+    "dbscan_xyz_06": {
+      "method": "dbscan",
+      "parameters": {
+        "dimensions": "xyz",
+        "eps": 0.6,
+        "min_samples": 5
+      }
+    }
+  }
+}
